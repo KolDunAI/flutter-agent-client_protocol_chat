@@ -196,9 +196,10 @@ void main() {
       expect(await answer.future, contains('y'));
       expect(a.running, isFalse);
 
-      await t.tap(find.byTooltip('Прошлые разговоры'));
+      await t.tap(find.byTooltip('История разговоров'));
       await beat(t, 2);
       expect(find.text('Старый'), findsOneWidget);
+      expect(find.text('привет'), findsWidgets);
       await t.tap(find.text('Закрыть'));
       await beat(t);
       await t.tap(find.byTooltip('Настройки агента'));
@@ -248,11 +249,38 @@ void main() {
       expect(a.chat!.messages.last.text, 'Заметка **добавлена**.');
       expect(jsonEncode(seen.first['messages']), contains('Заметок: 0'));
       expect(t.takeException(), isNull);
-      final saved = File('${dir.path}/api-chat.json');
-      for (var i = 0; i < 40 && !saved.existsSync(); i++) {
+      final saved = (await a.history.list()).single;
+      expect((saved.title, saved.agentName), ('запиши молоко', 'z/free:free'));
+      expect(jsonEncode([saved.toJson(), (await a.history.load(saved.id))!.$2]), isNot(contains('test-key')));
+
+      // разговор из другого проекта продолжается в этом
+      await a.openProject('б', title: 'Второй');
+      await beat(t, 2);
+      await t.tap(find.byTooltip('История разговоров'));
+      await beat(t, 2);
+      expect(find.text('Без проекта'), findsOneWidget);
+      await shot(t, 'history');
+      await t.tap(find.byTooltip('Действия с разговором'));
+      await beat(t);
+      await t.tap(find.text('Прочитать'));
+      await beat(t, 2);
+      expect(find.text('Добавляет заметку: молоко'), findsOneWidget);
+      await shot(t, 'read');
+      await t.tap(find.text('Продолжить здесь'));
+      await beat(t, 3);
+      expect(find.text('запиши молоко'), findsOneWidget);
+      expect((await a.history.list()), hasLength(1), reason: 'пока ничего не написано, копии нет');
+      await t.enterText(find.byKey(const ValueKey('chatInput')), 'ещё');
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      for (var i = 0; i < 20 && a.chat!.pending == null; i++) {
         await beat(t);
       }
-      expect(saved.readAsStringSync(), isNot(contains('test-key')));
+      a.chat!.decide(true);
+      await beat(t, 3);
+      expect(jsonEncode(seen.last['messages']), allOf(contains('запиши молоко'), contains('другом проекте')));
+      final groups = await a.chatHistory();
+      expect([for (final g in groups) (g.title, g.current, g.chats.length)], [('Второй', true, 1), ('Без проекта', false, 1)]);
+      expect(t.takeException(), isNull);
       await close(t);
     });
   }

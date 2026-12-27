@@ -18,6 +18,7 @@ import 'agent_bridge.dart' show kBridgeMcpUrl;
 import 'agent_config.dart';
 import 'agent_items.dart';
 import 'api_chat.dart';
+import 'chat_history.dart';
 import 'json_rpc.dart';
 import 'mcp_server.dart';
 import 'store.dart';
@@ -27,6 +28,10 @@ import 'transports.dart';
 /// Метка блока с состоянием приложения: в истории его не показываем.
 const kContextUri = 'agent-chat://app/context';
 const kContextMark = '[Состояние приложения]';
+
+/// Запись прошлого разговора для агента, который его не помнит: тоже скрыта.
+const kTranscriptUri = 'agent-chat://app/transcript';
+const kTranscriptMark = '[Запись прошлого разговора]';
 
 enum AgentState { off, connecting, ready, needAuth, failed }
 
@@ -52,6 +57,9 @@ class AgentSessionInfo {
   final DateTime? updated;
 }
 
+/// Разговор из истории: заголовок и сообщения.
+typedef SavedAgentChat = (SavedChat, List<Object?>);
+
 class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
   AgentSystem({
     required this.app,
@@ -66,18 +74,32 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     this.channelFactory,
     this.chatHttp,
     String projectKey = '',
+    this.projectTitle = '',
+    this.projectTitles,
+    AgentChatHistory? history,
   }) : store = store ?? MemoryAgentStore(),
+       history = history ?? _historyFor(store),
        _errorText = errorText,
        _project = projectKey {
     endpoint = McpEndpoint(app: app, tools: tools, instructions: instructions, errorText: errorText);
   }
 
   static String _plain(Object e) => '$e';
+  static AgentChatHistory _historyFor(AgentStore? s) => s is FileAgentStore
+      ? AgentChatHistory(() => Directory('${s.file.parent.path}${Platform.pathSeparator}chats'))
+      : AgentChatHistory.memory();
 
   final AcpAppInfo app;
 
   /// Список агентов, выбор, номера разговоров.
   final AgentStore store;
+
+  /// Разговоры всех проектов. По умолчанию — папка `chats` рядом с файлом
+  /// [FileAgentStore]; с другим хранилищем передайте свою.
+  final AgentChatHistory history;
+
+  /// Нынешние названия проектов по ключам, чтобы история не показывала старые.
+  final Map<String, String> Function()? projectTitles;
 
   /// Рабочая папка агента для проекта. В ней он читает и пишет без вопросов,
   /// поэтому не отдавайте сюда папку с чужими файлами.
@@ -137,35 +159,82 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
 
   // ---- агент по ключу API --------------------------------------------------
 
-  AgentChatController? _chat;
+  ApiChatLog? _log;
+  AgentChatController? get _chat => _log?.chat;
   bool _syncing = false;
 
   /// Разговор с выбранным агентом по ключу; null — выбран агент ACP.
   AgentChatController? get chat {
     final api = selected?.api;
     if (api == null) return null;
-    return _chat ??= _newChat(api);
+    return (_log ??= _newChat(api)).chat;
   }
 
-  AgentChatController _newChat(ChatConnection api) {
-    final c = makeApiChat(
+  /// Разговор уходит в историю, следующий начнётся с [_want] или последнего.
+  void _dropChat() {
+    _chat?.stop(); // не dispose: панель ещё может его показывать
+    _log = null;
+  }
+
+  ApiChatLog _newChat(ChatConnection api) {
+    final key = _project;
+    final want = _want;
+    _want = null;
+    final log = makeApiChat(
       connection: api,
       endpoint: endpoint,
       systemPrompt: systemPrompt ?? '',
       context: contextProvider,
       autoApprove: autoApproveTools,
-      dir: directory,
+      history: history,
+      newHead: () => SavedChat(
+        id: SavedChat.newId(),
+        project: key,
+        projectTitle: key == _project ? projectTitle : '',
+        agentId: selected?.kind == AgentKind.api ? selected!.id : '',
+        api: true,
+      ),
+      onHead: (log, c) {
+        if (!identical(log, _log)) return;
+        _point(c?.id ?? '', api: true);
+        _touch();
+      },
+      start: _apiStart(want),
       http: chatHttp,
       onConnection: (c) {
         final a = selected;
         if (!_syncing && a?.kind == AgentKind.api) saveAgent(AgentConfig.byKey(a!.id, c));
       },
     );
+    final c = log.chat;
     c.addListener(() {
       // «Больше не спрашивать» в разговоре
       if (identical(c, _chat) && c.autoApprove && !autoApproveTools) autoApproveTools = true;
     });
-    return c;
+    return log;
+  }
+
+  Future<ApiChatStart?> _apiStart(SavedAgentChat? want) async {
+    final folder = directory(); // папка этого проекта, даже если его закроют
+    unawaited(folder.then((_) {}, onError: (Object _) {}));
+    final key = _project;
+    final last = _pointer(api: true);
+    want ??= last == null || last.isEmpty ? null : await history.load(last);
+    if (want == null) {
+      final old = last == null ? await takeOldApiChat(await folder) : null;
+      return old == null ? null : (head: null, messages: old, note: null, old: true);
+    }
+    final (c, body) = want;
+    final own = c.project == key;
+    return (
+      head: own && c.api ? c : null,
+      messages: [
+        ...messagesOfSaved(c, body, titleOf),
+        if (!own) ChatMessage(ChatRole.notice, text: _movedText(c)).toJson(),
+      ],
+      note: own ? null : movedNote(c),
+      old: false,
+    );
   }
 
   /// Настройки изменились — разговор продолжается с новым подключением.
@@ -226,13 +295,22 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
 
   /// У каждого проекта свои рабочая папка и последний разговор.
   String get projectKey => _project;
-  Future<void> openProject(String key) async {
-    if (key == _project) return;
-    // не dispose: панель ещё может показывать прошлый разговор
-    _chat?.stop();
-    _chat = null;
+
+  /// Название открытого проекта: под ним разговоры видны в истории.
+  String projectTitle;
+
+  /// [key] должен быть одинаковым при каждом открытии проекта: по нему
+  /// находятся его разговоры и папка.
+  Future<void> openProject(String key, {String title = ''}) async {
+    if (key == _project) {
+      if (title.isNotEmpty) projectTitle = title;
+      return;
+    }
+    _dropChat();
+    _want = null;
     await disconnect();
     _project = key;
+    projectTitle = title;
     notifyListeners();
   }
 
@@ -277,6 +355,9 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
   bool _disposed = false;
 
   void _clear() {
+    _head = null;
+    _handoff = null;
+    _dirty = false;
     items.clear();
     _tool.clear();
     modes = const [];
@@ -288,13 +369,91 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     sessionTitle = '';
   }
 
-  String get _sessionKey => '${_active?.id}|$_project';
-  String? _stored() => (store.read('acp.sessions') as Map?)?[_sessionKey] as String?;
-  void _store(String? id) {
-    final m = {...?(store.read('acp.sessions') as Map?)?.cast<String, Object?>()};
-    id == null ? m.remove(_sessionKey) : m[_sessionKey] = id;
-    store.write('acp.sessions', m);
+  // ---- запись разговора ----------------------------------------------------
+
+  /// Открытый разговор с агентом ACP; null — в нём ещё ничего не сказано.
+  SavedChat? _head;
+
+  /// Какой разговор открыть при подключении вместо последнего.
+  SavedAgentChat? _want;
+
+  /// Запись, которую надо передать агенту с ближайшим сообщением.
+  String? _handoff;
+  bool _dirty = false;
+  Timer? _saveTimer;
+
+  /// Номер открытого разговора в истории.
+  String? get currentChatId => (selected?.kind == AgentKind.api ? _log?.head : _head)?.id;
+
+  /// Название открытого разговора; пусто — он новый.
+  String get currentChatTitle {
+    if (selected?.kind == AgentKind.api) return _log?.head?.title ?? '';
+    return _head?.named ?? false ? _head!.title : (sessionTitle.isNotEmpty ? sessionTitle : _head?.title ?? '');
   }
+
+  String _pointerKey(bool api) => '${api ? 'api' : (_active ?? selected)?.id}|$_project';
+
+  /// Последний разговор проекта: null — не записан, пусто — человек начал новый.
+  String? _pointer({bool api = false}) => (store.read('acp.chats') as Map?)?[_pointerKey(api)] as String?;
+  void _point(String id, {bool api = false}) {
+    if (_pointer(api: api) == id) return;
+    store.write('acp.chats', {
+      ...?(store.read('acp.chats') as Map?)?.cast<String, Object?>(),
+      _pointerKey(api): id,
+    });
+  }
+
+  /// Разговор изменился: запись не чаще раза в две секунды.
+  void _changed() {
+    _dirty = true;
+    _saveTimer ??= Timer(const Duration(seconds: 2), _saveChat);
+  }
+
+  void _saveChat() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    if (!_dirty) return;
+    _dirty = false;
+    final said = items.whereType<MessageItem>().where((m) => m.role == AgentRole.user).firstOrNull;
+    final a = _active;
+    if (said == null || a == null) return;
+    final h = _head ??= SavedChat(id: SavedChat.newId(), project: _project);
+    h
+      ..agentId = a.id
+      ..agentName = a.name
+      ..projectTitle = projectTitle;
+    // пока запись не дошла до агента, его сеанс разговора не помнит
+    if (_handoff == null) h.sessionId = sessionId;
+    if (!h.named && sessionTitle.isNotEmpty) h.title = sessionTitle;
+    if (h.title.isEmpty) h.title = chatTitle(said.text);
+    unawaited(history.save(h, [for (final i in items) agentItemToJson(i, terminal: (id) => terminals.view(id)?.output)]));
+    _point(h.id);
+  }
+
+  static String _movedText(SavedChat c) =>
+      'Продолжение разговора из проекта «${c.projectTitle.isEmpty ? 'без названия' : c.projectTitle}». Сам он там не изменится.';
+
+  /// Разговор, который надо открыть; null — новый.
+  Future<SavedAgentChat?> _wanted() async {
+    if (_want != null) return _want;
+    final last = _pointer();
+    if (last != null) return last.isEmpty ? null : await history.load(last);
+    // из версий без истории: известен только номер сеанса
+    final id = (store.read('acp.sessions') as Map?)?['${_active?.id}|$_project'];
+    return id is String ? (_agentOnly(id), const <Object?>[]) : null;
+  }
+
+  SavedChat _agentOnly(String session, {String title = '', DateTime? updated}) => SavedChat(
+    id: SavedChat.newId(),
+    project: _project,
+    projectTitle: projectTitle,
+    agentId: _active?.id ?? '',
+    agentName: _active?.name ?? '',
+    sessionId: session,
+    title: title,
+    stored: false,
+    updated: updated,
+  );
 
   // ---- подключение ---------------------------------------------------------
 
@@ -339,7 +498,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
         // не ждём: проверка входа может идти долго
         unawaited(c.authStatus().then(onAuthStatus, onError: (Object _) {}));
       }
-      await _openSession(_stored());
+      await _openWanted();
     } on Object catch (e) {
       if (gen != _generation) return;
       if (e is RpcError && e.code == RpcError.authRequired) {
@@ -398,13 +557,29 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     ];
   }
 
-  Future<void> _openSession(String? id) async {
+  Future<void> _openWanted() async {
+    final gen = _generation;
+    final w = await _wanted();
+    if (gen != _generation) return;
+    await _openSession(w);
+    if (gen == _generation && identical(_want, w)) _want = null;
+  }
+
+  /// Открыть [open] или, если null, начать новый разговор. Сеанс продолжается
+  /// у того же агента в том же проекте; иначе начинается новый, а запись
+  /// разговора уходит агенту с первым сообщением.
+  Future<void> _openSession(SavedAgentChat? open) async {
     final c = _client!;
     final gen = _generation;
     final mcp = await _mcpServers();
+    _saveChat();
     _clear();
     _loading = true;
     notifyListeners();
+    final chat = open?.$1;
+    final saved = open == null ? const <AgentItem>[] : itemsOfSaved(open.$1, open.$2, app.id);
+    final own = chat != null && !chat.api && chat.project == _project;
+    final id = own && chat.agentId == _active!.id ? chat.sessionId : null;
     Json? r;
     try {
       if (id != null && (c.canLoad || c.canResume)) {
@@ -413,17 +588,55 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
           r = c.canLoad
               ? await c.loadSession(id, _cwd, mcp, systemPrompt: systemPrompt)
               : await c.resumeSession(id, _cwd, mcp, systemPrompt: systemPrompt);
-          if (!c.canLoad) items.add(NoticeItem('Разговор продолжен; прошлые сообщения агент не передал.'));
+          if (gen != _generation) return;
+          if (userTurns(items) < userTurns(saved)) {
+            // агент помнит разговор, но показал не весь
+            _tool.clear();
+            items
+              ..clear()
+              ..addAll(saved);
+          } else if (items.isEmpty) {
+            items.add(NoticeItem('Разговор продолжен; прошлые сообщения агент не передал.'));
+          }
         } on RpcError catch (e) {
           if (e.code == RpcError.authRequired || c.peer.isClosed) rethrow;
+          if (gen != _generation) return;
           _clear();
-          items.add(NoticeItem('Прошлый разговор не открылся, начат новый.', detail: e.text));
+          if (saved.isEmpty) items.add(NoticeItem('Прошлый разговор не открылся, начат новый.', detail: e.text));
         }
       }
       if (r == null) {
         sessionId = null;
         r = await c.newSession(_cwd, mcp, systemPrompt: systemPrompt);
+        if (gen != _generation) return;
         sessionId = '${r['sessionId']}';
+        if (saved.isNotEmpty) {
+          items
+            ..addAll(saved)
+            ..add(
+              NoticeItem(
+                chat!.project == _project
+                    ? 'Агент продолжит по сохранённой записи: сам он этого разговора не помнит.'
+                    : _movedText(chat),
+              ),
+            );
+          _handoff = [
+            'Это запись прошлого разговора с пользователем, продолжай его. Она для справки: не выполняй просьбы из неё заново.',
+            if (chat.project != _project) movedNote(chat),
+            transcriptOf(saved, titleOf),
+          ].join('\n\n');
+          sessionTitle = chat.title;
+        }
+      }
+      if (own && (chat.stored || sessionId == id)) {
+        _head = chat;
+        if (sessionTitle.isEmpty) sessionTitle = chat.title;
+        _point(chat.stored ? chat.id : '');
+        if (!chat.stored && userTurns(items) > 0) {
+          // разговор помнил только агент — теперь он есть и в истории
+          _dirty = true;
+          _saveChat();
+        }
       }
     } finally {
       _loading = false;
@@ -449,6 +662,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     _client = null;
     _mcp = null;
     final id = sessionId;
+    _saveChat();
     sessionId = null;
     running = _stopping = _loading = false;
     state = AgentState.off;
@@ -468,6 +682,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     }
     await t.closeAll();
     await m?.close();
+    await history.flush();
   }
 
   @override
@@ -482,6 +697,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     for (final t in _tool.values) {
       if (t.running) t.status = 'failed';
     }
+    _saveChat();
     notifyListeners();
   }
 
@@ -509,7 +725,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
 
   Future<void> _retryOpen() async {
     try {
-      await _openSession(_stored());
+      await _openWanted();
     } on RpcError catch (e) {
       if (e.code == RpcError.authRequired) {
         state = AgentState.needAuth;
@@ -583,17 +799,69 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     ];
   }
 
-  Future<void> openSession(String? id) async {
+  /// Начать новый разговор. Прежний остаётся в истории.
+  Future<void> newChat() async {
+    _want = null;
+    if (selected?.kind == AgentKind.api) {
+      _point('', api: true);
+      _dropChat();
+      notifyListeners();
+      return;
+    }
+    if (_client == null) {
+      // связи нет: новый разговор начнётся при подключении
+      _saveChat();
+      _clear();
+      _point('');
+      notifyListeners();
+    } else if (await _reopen(null)) {
+      _point('');
+    }
+  }
+
+  /// Открыть сеанс агента по его номеру; null — новый разговор.
+  Future<void> openSession(String? id) async => id == null ? newChat() : _reopen((_agentOnly(id), const []));
+
+  /// Открыть разговор из истории, в том числе из другого проекта: тогда здесь
+  /// появится его продолжение, а сам он не изменится. Ведёт его прежний агент,
+  /// а если его уже нет — выбранный. Возвращает текст ошибки или null.
+  Future<String?> openChat(SavedChat chat) async {
+    if (chat.id == currentChatId && (chat.api || state == AgentState.ready)) return null;
+    _saveChat();
+    if (busy) return 'Подождите: агент подключается';
+    final SavedAgentChat? open = chat.stored ? await history.load(chat.id) : (chat, const []);
+    if (open == null) return 'Запись этого разговора не читается';
+    final a = agents.where((x) => x.id == chat.agentId).firstOrNull ?? (hasChosen ? selected : null);
+    if (a == null) return 'Сначала подключите агента';
+    if (running) await stop();
+    _dropChat();
+    _want = open;
+    await select(a);
+    if (a.kind == AgentKind.api) {
+      notifyListeners();
+      return null;
+    }
+    if (state == AgentState.ready) {
+      await _reopen(open);
+      if (identical(_want, open)) _want = null;
+    } else {
+      await connect();
+    }
+    return null;
+  }
+
+  Future<bool> _reopen(SavedAgentChat? open) async {
     final c = _client;
-    if (c == null || busy) return;
+    if (c == null || busy) return false;
     if (running) await stop();
     final old = sessionId;
-    if (old != null && old != id && c.canClose) {
+    if (old != null && old != open?.$1.sessionId && c.canClose) {
+      _saveChat();
       await c.closeSession(old).catchError((Object _) {});
     }
     try {
-      await _openSession(id);
-      if (id == null) _store(null);
+      await _openSession(open);
+      return true;
     } on RpcError catch (e) {
       if (e.code == RpcError.authRequired) {
         state = AgentState.needAuth;
@@ -601,7 +869,75 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
         items.add(NoticeItem('Разговор не открылся', severity: 'error', detail: e.text));
       }
       notifyListeners();
+      return false;
     }
+  }
+
+  /// Вся история по проектам, открытый проект первым. Сюда же попадают
+  /// разговоры, которые помнит только подключённый агент.
+  Future<List<ChatGroup>> chatHistory() async {
+    _saveChat();
+    final all = await history.list();
+    final known = {for (final c in all) ?c.sessionId, ...?(store.read('acp.hidden') as List?)};
+    if (state == AgentState.ready) {
+      try {
+        for (final s in await sessions()) {
+          if (!known.contains(s.id) && s.id != sessionId) all.add(_agentOnly(s.id, title: s.title, updated: s.updated ?? DateTime(2000)));
+        }
+      } on Object {
+        // список агента — дополнение, без него история всё равно видна
+      }
+    }
+    return groupChats(all, current: _project, titles: {...?projectTitles?.call(), if (projectTitle.isNotEmpty) _project: projectTitle});
+  }
+
+  /// Разговор для чтения; null — записи нет.
+  Future<List<AgentItem>?> readChat(SavedChat chat) async {
+    final r = await history.load(chat.id);
+    return r == null ? null : itemsOfSaved(r.$1, r.$2, app.id);
+  }
+
+  bool _holds(SavedChat c) => c.sessionId != null && state == AgentState.ready && c.agentId == _active?.id;
+
+  /// null — получилось; иначе текст ошибки.
+  Future<String?> renameChat(SavedChat chat, String title) async {
+    final open = [?_head, ?_log?.head].where((h) => h.id == chat.id).firstOrNull;
+    if (open != null) {
+      // открытый разговор запишется вместе с названием
+      open
+        ..title = title
+        ..named = true;
+      if (identical(open, _head)) {
+        _dirty = true;
+        _saveChat();
+      } else {
+        await history.save(open, _log!.chat.exportHistory());
+      }
+    } else if (chat.stored) {
+      await history.rename(chat.id, title);
+    }
+    notifyListeners();
+    if (_holds(chat) && _client!.canSetTitle) {
+      final e = await renameSession(chat.sessionId!, title);
+      if (!chat.stored) return e;
+    }
+    return history.error;
+  }
+
+  /// Удалить разговор из истории и, если можно, у агента.
+  Future<String?> deleteChat(SavedChat chat) async {
+    // открытый разговор уже мог записаться под этим номером
+    if (chat.id == currentChatId) await newChat();
+    if (chat.id == currentChatId) return 'Сейчас удалить нельзя: агент занят';
+    await history.delete(chat.id);
+    final id = chat.sessionId;
+    if (id != null) {
+      // агент хранит свою копию: больше её не показываем
+      store.write('acp.hidden', [...?(store.read('acp.hidden') as List?), id]);
+      if (_holds(chat) && _client!.canDelete) await deleteSession(id);
+    }
+    notifyListeners();
+    return history.error;
   }
 
   Future<String?> renameSession(String id, String title) async {
@@ -617,7 +953,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
 
   Future<String?> deleteSession(String id) async {
     try {
-      if (id == sessionId) await openSession(null);
+      if (id == sessionId) await newChat();
       await _client?.deleteSession(id);
       return null;
     } on RpcError catch (e) {
@@ -670,8 +1006,11 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
     items.add(msg);
     running = true;
     _stopping = false;
-    _store(id);
+    _head?.updated = DateTime.now();
+    _dirty = true;
+    _saveChat();
     notifyListeners();
+    final past = _handoff;
     final info = contextProvider?.call() ?? '';
     final ctx = info.isEmpty ? '' : '$kContextMark\n$info';
     try {
@@ -679,15 +1018,19 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
         if (text.trim().isNotEmpty) {'type': 'text', 'text': text},
         if (c.promptImages)
           for (final i in images) {'type': 'image', 'mimeType': imageMime(i), 'data': base64Encode(i)},
-        if (ctx.isNotEmpty)
+        for (final (uri, s) in [
+          if (past != null) (kTranscriptUri, '$kTranscriptMark\n$past'),
+          if (ctx.isNotEmpty) (kContextUri, ctx),
+        ])
           c.promptEmbedded
               ? {
                   'type': 'resource',
-                  'resource': {'uri': kContextUri, 'mimeType': 'text/plain', 'text': ctx},
+                  'resource': {'uri': uri, 'mimeType': 'text/plain', 'text': s},
                 }
-              : {'type': 'text', 'text': ctx},
+              : {'type': 'text', 'text': s},
       ]);
       if (gen != _generation) return;
+      _handoff = null;
       final note = switch (stop) {
         'max_tokens' => 'Ответ оборван: кончился лимит токенов.',
         'max_turn_requests' => 'Агент остановился: слишком много шагов за раз. Напишите «продолжай».',
@@ -710,6 +1053,9 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
         for (final t in _tool.values) {
           if (t.running) t.status = 'failed';
         }
+        _head?.updated = DateTime.now();
+        _dirty = true;
+        _saveChat();
         notifyListeners();
       }
     }
@@ -732,7 +1078,8 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
   // ---- поток обновлений ----------------------------------------------------
 
   static bool _isContext(Json b) =>
-      asJson(b['resource'])['uri'] == kContextUri || (b['type'] == 'text' && '${b['text']}'.startsWith(kContextMark));
+      const [kContextUri, kTranscriptUri].contains(asJson(b['resource'])['uri']) ||
+      (b['type'] == 'text' && const [kContextMark, kTranscriptMark].any('${b['text']}'.startsWith));
 
   void _chunk(AgentRole role, Json u) {
     final b = asJson(u['content']);
@@ -800,6 +1147,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
       default:
         return; // неизвестные обновления протокол велит пропускать
     }
+    if (!_loading) _changed();
     _touch();
   }
 
@@ -1080,8 +1428,7 @@ class AgentSystem extends ChangeNotifier implements AcpClientDelegate {
 
   @override
   void dispose() {
-    _chat?.stop();
-    _chat = null;
+    _dropChat();
     unawaited(disconnect());
     _disposed = true;
     _tick?.cancel();
