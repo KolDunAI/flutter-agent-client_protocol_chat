@@ -1,0 +1,358 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as h;
+import 'package:http/testing.dart';
+import 'package:agent_client_protocol_chat/agent_client_protocol_chat.dart';
+
+const conn = ChatConnection(apiKey: 'sk-test', model: 'm/x', vision: true, tools: true, contextLength: 100000);
+
+h.StreamedResponse sse(List<Object> chunks, {bool done = true}) => h.StreamedResponse(
+  Stream.fromIterable([
+    utf8.encode(': OPENROUTER PROCESSING\n\n'),
+    for (final c in chunks) utf8.encode('data: ${jsonEncode(c)}\n\n'),
+    if (done) utf8.encode('data: [DONE]\n\n'),
+  ]),
+  200,
+  headers: {'content-type': 'text/event-stream'},
+);
+
+Map<String, Object?> delta(Map<String, Object?> d, [String? finish]) => {
+  'choices': [
+    {'delta': d, 'finish_reason': finish},
+  ],
+};
+
+/// Сервер по сценарию: каждый запрос берёт следующий ответ.
+class Script {
+  Script(this.replies);
+  final List<FutureOr<h.StreamedResponse> Function()> replies;
+  final requests = <Map<String, Object?>>[];
+  h.Client client() => MockClient.streaming((r, body) async {
+    expect(r.headers['Authorization'], 'Bearer sk-test');
+    expect('${r.url}', 'https://openrouter.ai/api/v1/chat/completions');
+    requests.add((jsonDecode(await body.bytesToString()) as Map).cast());
+    return replies[requests.length - 1]();
+  });
+}
+
+final png = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2]);
+
+AgentChatController make(Script s, {List<AgentTool>? tools, bool auto = true, ChatConnection c = conn}) =>
+    AgentChatController(
+      connection: c,
+      http: s.client,
+      autoApprove: auto,
+      retryDelay: Duration.zero,
+      systemPrompt: 'sys',
+      contextProvider: () => 'ctx',
+      tools:
+          tools ??
+          [AgentTool(name: 'draw', description: 'd', run: (a) async => ToolOutput('drew ${a['n']}', images: [png]))],
+    );
+
+void main() {
+  test('поток, вызов инструмента из кусочков, размышления и картинка возвращаются модели', () async {
+    final s = Script([
+      () => sse([
+        delta({
+          'reasoning': 'ду',
+          'reasoning_details': [
+            {'type': 'reasoning.text', 'index': 0, 'text': 'ду'},
+          ],
+        }),
+        delta({
+          'reasoning': 'маю',
+          'reasoning_details': [
+            {'type': 'reasoning.text', 'index': 0, 'text': 'маю', 'signature': 's'},
+          ],
+        }),
+        delta({
+          'tool_calls': [
+            {
+              'index': 0,
+              'id': 'a',
+              'function': {'name': 'draw', 'arguments': '{"n"'},
+            },
+          ],
+        }),
+        delta({
+          'tool_calls': [
+            {
+              'index': 0,
+              'function': {'arguments': ':3}'},
+            },
+          ],
+        }, 'tool_calls'),
+        {
+          'choices': <Object>[],
+          'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'cost': 0.5},
+        },
+      ]),
+      () => sse([
+        delta({'content': 'Гото'}),
+        delta({'content': 'во'}, 'stop'),
+      ]),
+    ]);
+    final c = make(s);
+    await c.send('рисуй');
+    expect(c.error, isNull);
+    expect(c.messages.last.text, 'Готово');
+    expect(c.messages[1].reasoning, 'думаю');
+    expect(c.contextTokens, 15);
+    expect(c.cost, 0.5);
+    final m = s.requests[1]['messages']! as List;
+    expect([for (final x in m) (x as Map)['role']], ['system', 'user', 'assistant', 'tool', 'user']);
+    expect((m[1] as Map)['content'], 'ctx\n\nрисуй');
+    expect((m[2] as Map)['reasoning_details'], [
+      {'type': 'reasoning.text', 'index': 0, 'text': 'думаю', 'signature': 's'},
+    ]);
+    expect((m[3] as Map)['content'], 'drew 3');
+    expect((m[3] as Map)['tool_call_id'], 'a');
+    expect(jsonEncode(m[4]), contains('data:image/png;base64,'));
+    // другой модели чужие размышления не отдаём, слепой — картинки
+    c.connection = conn.withModel('other');
+    final again = jsonEncode(c.buildRequest());
+    expect(again, isNot(contains('reasoning')));
+    expect(again, isNot(contains('image_url')));
+  });
+
+  test('параллельные вызовы: с одним index и без index', () async {
+    Map<String, Object?> call(String id, int n, {bool index = true}) => delta({
+      'tool_calls': [
+        {
+          if (index) 'index': 0,
+          'id': id,
+          'function': {'name': 'draw', 'arguments': '{"n":$n}'},
+        },
+      ],
+    });
+    for (final index in [true, false]) {
+      final s = Script([
+        () => sse([call('a', 1, index: index), call('b', 2, index: index)]),
+        () => sse([delta({'content': 'ок'})]),
+      ]);
+      final c = make(s);
+      await c.send('x');
+      expect([for (final t in c.messages[1].calls) t.output!.text], ['drew 1', 'drew 2']);
+    }
+  });
+
+  test('битые аргументы и незнакомый инструмент — ошибка для модели, а не сбой', () async {
+    Map<String, Object?> call(int i, String name, String args) => {
+      'index': i,
+      'id': 'c$i',
+      'function': {'name': name, 'arguments': args},
+    };
+    final s = Script([
+      () => sse([
+        delta({
+          'tool_calls': [call(0, 'draw', '{"n":'), call(1, 'nope', '{}')],
+        }),
+      ]),
+      () => sse([delta({'content': 'ок'})]),
+    ]);
+    final c = make(s);
+    await c.send('x');
+    expect(c.messages[1].calls.every((t) => t.status == ToolStatus.failed), isTrue);
+    final sent = ((s.requests[1]['messages']! as List)[2] as Map)['tool_calls'] as List;
+    expect(((sent.first as Map)['function'] as Map)['arguments'], '{}');
+  });
+
+  test('разрешение: отказ и «больше не спрашивать»', () async {
+    h.StreamedResponse ask() => sse([
+      delta({
+        'tool_calls': [
+          {
+            'index': 0,
+            'id': 'a',
+            'function': {'name': 'draw', 'arguments': '{"n":1}'},
+          },
+        ],
+      }),
+    ]);
+    final s = Script([ask, ask, ask, () => sse([delta({'content': 'ок'})])]);
+    final c = make(s, auto: false);
+    final run = c.send('x');
+    Future<void> until(bool Function() f) async {
+      while (!f()) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    }
+
+    await until(() => c.pending != null);
+    c.decide(false);
+    await until(() => c.pending != null);
+    c.decide(true, always: true);
+    await run;
+    final calls = [for (final m in c.messages) ...m.calls];
+    expect([for (final t in calls) t.output!.isError], [true, false, false]);
+  });
+
+  test('остановка обрывает поток, недописанный вызов не выполняется', () async {
+    final body = StreamController<List<int>>();
+    final s = Script([
+      () => h.StreamedResponse(body.stream, 200, headers: {'content-type': 'text/event-stream'}),
+      () => sse([delta({'content': 'дальше'})]),
+    ]);
+    final c = make(s);
+    final run = c.send('x');
+    body.add(utf8.encode('data: ${jsonEncode(delta({'content': 'нач'}))}\n\n'));
+    body.add(
+      utf8.encode(
+        'data: ${jsonEncode(delta({
+          'tool_calls': [
+            {
+              'index': 0,
+              'id': 'a',
+              'function': {'name': 'draw', 'arguments': '{'},
+            },
+          ],
+        }))}\n\n',
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    c.stop();
+    await run.timeout(const Duration(seconds: 2));
+    expect(c.busy, isFalse);
+    expect(c.error, isNull);
+    expect(c.messages.last.text, 'нач');
+    expect(c.messages.last.calls, isEmpty);
+    await c.send('y');
+    expect(c.messages.last.text, 'дальше');
+  });
+
+  test('ошибки: повтор при 429, понятный текст, ключ не показывается, сбой посреди потока', () async {
+    h.StreamedResponse fail(int code, String msg) => h.StreamedResponse(
+      Stream.value(
+        utf8.encode(
+          jsonEncode({
+            'error': {'code': code, 'message': msg},
+          }),
+        ),
+      ),
+      code,
+      headers: {'content-type': 'application/json'},
+    );
+    final s = Script([
+      () => fail(429, 'slow down'),
+      () => sse([delta({'content': 'ок'})]),
+      () => fail(401, 'bad key sk-test'),
+      () => sse([
+        delta({'content': 'полов'}),
+        {
+          'error': {'code': 502, 'message': 'upstream'},
+          'choices': [
+            {'delta': {'content': ''}, 'finish_reason': 'error'},
+          ],
+        },
+      ]),
+    ]);
+    final c = make(s);
+    await c.send('x');
+    expect(c.messages.last.text, 'ок');
+    await c.send('y');
+    expect(c.error!.status, 401);
+    expect('${c.error}', isNot(contains('sk-test')));
+    expect(c.messages.last.role, ChatRole.user);
+    await c.retry();
+    expect(c.error!.status, 502);
+    expect(c.messages.last.text, 'полов');
+    expect(s.requests.length, 4);
+  });
+
+  test('сервер без потока отвечает целиком', () async {
+    final s = Script([
+      () => h.StreamedResponse(
+        Stream.value(
+          utf8.encode(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {'content': 'привет'},
+                  'finish_reason': 'stop',
+                },
+              ],
+            }),
+          ),
+        ),
+        200,
+        headers: {'content-type': 'application/json'},
+      ),
+    ]);
+    final c = make(s);
+    await c.send('x');
+    expect(c.messages.last.text, 'привет');
+  });
+
+  test('история сохраняется; длинная — урезается целыми ходами', () async {
+    final s = Script([
+      () => sse([
+        delta({
+          'tool_calls': [
+            {
+              'index': 0,
+              'id': 'a',
+              'function': {'name': 'draw', 'arguments': '{"n":1}'},
+            },
+          ],
+        }),
+      ]),
+      () => sse([delta({'content': 'ок'})]),
+    ]);
+    final c = make(s);
+    await c.send('x');
+    final d = make(Script([]))..restoreHistory(jsonDecode(jsonEncode(c.exportHistory())));
+    expect(d.messages[1].calls.single.output!.text, 'drew 1');
+    expect(d.messages.last.text, 'ок');
+
+    final long = make(Script([]), c: const ChatConnection(apiKey: 'k', model: 'm', contextLength: 4000));
+    for (var i = 0; i < 10; i++) {
+      long.messages
+        ..add(ChatMessage(ChatRole.user, text: 'q$i ${'я' * 2000}'))
+        ..add(ChatMessage(ChatRole.assistant, text: 'a$i'));
+    }
+    final r = long.buildRequest();
+    expect(r.length, lessThan(12));
+    expect(r[1]['role'], 'user');
+    expect('${r.last['content']}', 'a9');
+  });
+
+  test('каталог: бесплатные, платные, не чат', () {
+    ModelInfo? p(Map<String, Object?> j, [String prov = 'openrouter']) => ModelInfo.parse(j, providerId: prov);
+    expect(p({'id': 'a/b:free'})!.kind, ModelKind.free);
+    expect(p({'id': 'a', 'pricing': {'prompt': '0', 'completion': '0'}})!.kind, ModelKind.free);
+    final auto = p({'id': 'openrouter/auto', 'pricing': {'prompt': '-1', 'completion': '-1'}})!;
+    expect((auto.kind, auto.promptPrice), (ModelKind.paid, null));
+    expect(
+      p({
+        'id': 'google/lyria',
+        'pricing': {'prompt': '0', 'completion': '0'},
+        'architecture': {
+          'output_modalities': ['text', 'audio'],
+        },
+      }),
+      isNull,
+    );
+    expect(p({'id': 'text-embedding-3-small'}, 'openai'), isNull);
+    expect(p({'id': 'gpt-x'}, 'openai')!.kind, ModelKind.paid);
+    expect(p({'id': 'qwen3:8b'}, 'custom')!.kind, ModelKind.unknown);
+    expect(priceLabel(0.00000125), r'$1,25');
+    expect(priceLabel(0.00001), r'$10');
+  });
+
+  test('адрес и ключ', () {
+    String? n(String s) => ChatConnection.normalizeUrl(s);
+    expect(n('localhost:11434'), 'http://localhost:11434/v1');
+    expect(n('192.168.1.5:1234/v1/'), 'http://192.168.1.5:1234/v1');
+    expect(n('api.deepseek.com'), 'https://api.deepseek.com/v1');
+    expect(n('https://x.y/api/v1/chat/completions'), 'https://x.y/api/v1');
+    expect(n('ftp://x'), isNull);
+    expect(n(''), isNull);
+    expect('$conn', isNot(contains('sk-test')));
+    expect(conn.toJson(includeKey: false).toString(), isNot(contains('sk-test')));
+    expect(ChatConnection.fromJson(conn.toJson())!.apiKey, 'sk-test');
+  });
+}

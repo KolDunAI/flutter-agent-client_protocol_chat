@@ -1,0 +1,407 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+
+import 'api.dart';
+import 'connection.dart';
+import 'message.dart';
+
+/// Вид картинки по первым байтам: PNG, JPEG или WebP.
+String imageMime(Uint8List b) => b.length > 3 && b[0] == 0xFF && b[1] == 0xD8
+    ? 'image/jpeg'
+    : b.length > 11 && b[0] == 0x52 && b[8] == 0x57
+    ? 'image/webp'
+    : 'image/png';
+
+/// Разговор с моделью: история, вызов инструментов, разрешения.
+/// Держите его выше дерева виджетов, чтобы разговор переживал перестройку.
+// ignore_for_file: prefer_initializing_formals
+class AgentChatController extends ChangeNotifier {
+  AgentChatController({
+    ChatConnection connection = const ChatConnection(),
+    this.tools = const [],
+    this.systemPrompt = '',
+    this.contextProvider,
+    this.onConnectionChanged,
+    this.onHistoryChanged,
+    this.http,
+    this.autoApprove = false,
+    this.maxSteps = 60,
+    this.retryDelay = const Duration(seconds: 3),
+  }) : _connection = connection;
+
+  List<AgentTool> tools;
+  String systemPrompt;
+
+  /// Справка о состоянии приложения; прикладывается к каждому сообщению
+  /// человека, но в разговоре не показывается.
+  final String? Function()? contextProvider;
+
+  /// Человек сменил модель — сохраните подключение.
+  void Function(ChatConnection c)? onConnectionChanged;
+
+  /// Ход закончен — можно сохранить [exportHistory].
+  void Function()? onHistoryChanged;
+  final HttpFactory? http;
+
+  /// Не спрашивать про инструменты, которые что-то меняют.
+  bool autoApprove;
+
+  /// Сколько обращений к модели допустимо на одно сообщение человека.
+  final int maxSteps;
+  final Duration retryDelay;
+
+  ChatConnection _connection;
+  ChatConnection get connection => _connection;
+  set connection(ChatConnection c) {
+    _connection = c;
+    error = null;
+    notifyListeners();
+    onConnectionChanged?.call(c);
+  }
+
+  final messages = <ChatMessage>[];
+  ChatApiException? error;
+
+  /// Что происходит, когда ответа ещё нет («Жду лимит…»).
+  String? status;
+  bool get busy => _cancel != null;
+  bool get stopping => _cancel?.isCancelled ?? false;
+  CancelToken? _cancel;
+
+  /// Размер последнего запроса и расход за разговор.
+  int contextTokens = 0;
+  double cost = 0;
+
+  /// Вызов, который ждёт решения человека.
+  ToolCall? pending;
+  Completer<bool>? _decision;
+
+  AgentTool? toolOf(ToolCall c) => tools.where((t) => t.name == c.name).firstOrNull;
+
+  String titleOf(ToolCall c) {
+    final t = toolOf(c)?.title?.call(c.safeArgs);
+    return t == null || t.isEmpty ? c.name : t;
+  }
+
+  Timer? _tick;
+  bool _disposed = false;
+
+  /// Поток ответа собирается в один кадр.
+  void _touch() => _tick ??= Timer(const Duration(milliseconds: 33), () {
+    _tick = null;
+    if (!_disposed) notifyListeners();
+  });
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  Future<void> send(String text, {List<Uint8List> images = const []}) async {
+    if (busy || (text.trim().isEmpty && images.isEmpty)) return;
+    messages.add(ChatMessage(ChatRole.user, text: text.trim(), images: [...images], context: contextProvider?.call()));
+    await _run();
+  }
+
+  /// Можно продолжить с того места, где ход оборвался.
+  bool get canRetry => !busy && messages.any((m) => m.role == ChatRole.user);
+
+  Future<void> retry() async {
+    if (canRetry) await _run();
+  }
+
+  void stop() {
+    _cancel?.cancel();
+    decide(false);
+    notifyListeners();
+  }
+
+  /// Ответ на [pending].
+  void decide(bool allow, {bool always = false}) {
+    if (always) autoApprove = true;
+    final d = _decision;
+    _decision = null;
+    pending = null;
+    if (d != null && !d.isCompleted) d.complete(allow);
+    notifyListeners();
+  }
+
+  /// Новый разговор.
+  void clear() {
+    stop();
+    messages.clear();
+    error = null;
+    contextTokens = 0;
+    cost = 0;
+    notifyListeners();
+    onHistoryChanged?.call();
+  }
+
+  List<Object?> exportHistory() => [for (final m in messages) m.toJson()];
+
+  void restoreHistory(Object? json) {
+    if (busy) return;
+    messages
+      ..clear()
+      ..addAll([for (final j in (json is List ? json : const [])) ?ChatMessage.fromJson(j)]);
+    notifyListeners();
+  }
+
+  void _notice(String s) => messages.add(ChatMessage(ChatRole.notice, text: s));
+
+  Future<void> _run() async {
+    final cancel = _cancel = CancelToken();
+    error = null;
+    notifyListeners();
+    try {
+      for (var step = 0; ; step++) {
+        if (step >= maxSteps) {
+          _notice('Агент сделал $maxSteps шагов подряд и остановился. Напишите «продолжай», если нужно.');
+          break;
+        }
+        final m = await _answer(cancel);
+        if (m.calls.isEmpty) break;
+        for (final c in m.calls) {
+          await _runTool(c, cancel);
+        }
+        if (cancel.isCancelled) break;
+      }
+    } on ChatCancelled {
+      // остановил человек
+    } on ChatApiException catch (e) {
+      error = e;
+    } finally {
+      status = null;
+      if (identical(_cancel, cancel)) _cancel = null;
+      notifyListeners();
+      if (!_disposed) onHistoryChanged?.call();
+    }
+  }
+
+  Future<ChatMessage> _answer(CancelToken cancel) async {
+    final conn = _connection;
+    final api = ChatApi(conn, http: http);
+    final body = buildRequest();
+    for (var attempt = 0; ; attempt++) {
+      final m = ChatMessage(ChatRole.assistant, model: conn.model);
+      messages.add(m);
+      try {
+        final (usage, reason) = await api.complete(
+          messages: body,
+          tools: conn.tools == false ? const [] : tools,
+          into: m,
+          onDelta: () {
+            status = null;
+            _touch();
+          },
+          cancel: cancel,
+        );
+        if (usage != null) {
+          contextTokens = usage.prompt + usage.completion;
+          cost += usage.cost ?? 0;
+        }
+        if (m.isEmpty) {
+          messages.remove(m);
+          _notice('Модель ничего не ответила. Попробуйте ещё раз или выберите другую модель.');
+        } else if (reason == 'length' && m.calls.isEmpty) {
+          _notice('Ответ оборвался: модель упёрлась в предел длины.');
+        } else if (reason == 'content_filter') {
+          _notice('Сервис остановил ответ своим фильтром.');
+        }
+        return m;
+      } on Object catch (e) {
+        m.calls.clear(); // недописанные вызовы выполнять нельзя
+        if (m.isEmpty || m.text.trim().isEmpty) messages.remove(m);
+        final again = e is ChatApiException && e.temporary && m.isEmpty && attempt < 2;
+        if (!again) rethrow;
+        final wait = e.retryAfter ?? retryDelay * (attempt + 1);
+        if (wait > const Duration(seconds: 30)) rethrow;
+        status = '${e.message}. Повторяю…';
+        notifyListeners();
+        await Future.any([Future<void>.delayed(wait), cancel.future]);
+        if (cancel.isCancelled) throw const ChatCancelled();
+      }
+    }
+  }
+
+  Future<void> _runTool(ToolCall c, CancelToken cancel) async {
+    void end(ToolOutput o) {
+      c.output = o;
+      c.status = o.isError ? ToolStatus.failed : ToolStatus.done;
+      notifyListeners();
+    }
+
+    if (cancel.isCancelled) return end(const ToolOutput('Остановлено пользователем', isError: true));
+    final t = toolOf(c);
+    if (t == null) return end(ToolOutput('Нет инструмента ${c.name}', isError: true));
+    final Map<String, Object?> args;
+    try {
+      args = c.parse();
+    } on FormatException catch (e) {
+      return end(ToolOutput('Аргументы не разобрать как JSON: ${e.message}', isError: true));
+    }
+    if (!t.readOnly && !autoApprove) {
+      c.status = ToolStatus.waiting;
+      pending = c;
+      final d = _decision = Completer<bool>();
+      notifyListeners();
+      if (!await d.future) {
+        return end(ToolOutput(cancel.isCancelled ? 'Остановлено пользователем' : 'Пользователь не разрешил', isError: true));
+      }
+    }
+    c.status = ToolStatus.running;
+    notifyListeners();
+    try {
+      end(await t.run(args));
+    } on Object catch (e) {
+      end(ToolOutput('$e', isError: true));
+    }
+  }
+
+  // ---- запрос --------------------------------------------------------------
+
+  /// Сколько последних картинок уходит в модель: каждая стоит токенов.
+  static const _keepImages = 4;
+  static const _maxToolText = 60000;
+
+  /// История в формате chat/completions, урезанная под контекст модели.
+  @visibleForTesting
+  List<Json> buildRequest() {
+    final list = [for (final m in messages) if (m.role != ChatRole.notice) m];
+    final short = <ToolCall>{};
+    final limit = _connection.contextLength;
+    if (limit != null) {
+      // четверть — на ответ; кириллица — примерно три знака на токен
+      final room = math.max(2000, limit * 3 ~/ 4) * 3 - systemPrompt.length - _toolsSize;
+      while (list.fold<int>(0, (s, m) => s + _size(m)) > room) {
+        final next = list.indexWhere((m) => m.role == ChatRole.user, 1);
+        if (next <= 0) break;
+        list.removeRange(0, next);
+      }
+      // один длинный ход: сокращаем старые ответы инструментов
+      if (list.fold<int>(0, (s, m) => s + _size(m)) > room) {
+        final calls = [for (final m in list) ...m.calls];
+        short.addAll(calls.take(math.max(0, calls.length - 6)));
+      }
+    }
+    final see = _connection.vision ?? false;
+    var left = _keepImages;
+    final out = <Json>[];
+    // с конца: свежие картинки важнее
+    for (final m in list.reversed) {
+      out.insertAll(0, m.role == ChatRole.user ? [_user(m, see, () => left-- > 0)] : _assistant(m, see, () => left-- > 0, short));
+    }
+    return [
+      if (systemPrompt.isNotEmpty) {'role': 'system', 'content': systemPrompt},
+      ...out,
+    ];
+  }
+
+  late final int _toolsSize = tools.fold(0, (s, t) => s + t.description.length + jsonEncode(t.parameters).length);
+
+  static int _size(ChatMessage m) =>
+      m.text.length +
+      (m.context?.length ?? 0) +
+      m.images.length * 4000 +
+      m.calls.fold<int>(
+        0,
+        (s, c) => s + c.arguments.length + math.min<int>(c.output?.text.length ?? 0, _maxToolText) + (c.output?.images.length ?? 0) * 4000,
+      );
+
+  static Json _image(Uint8List b) {
+    return {
+      'type': 'image_url',
+      'image_url': {'url': 'data:${imageMime(b)};base64,${base64Encode(b)}'},
+    };
+  }
+
+  static Json _user(ChatMessage m, bool see, bool Function() take) {
+    final pics = [if (see) for (final i in m.images) if (take()) i];
+    final text = [
+      ?m.context,
+      if (m.text.isNotEmpty) m.text,
+      if (m.images.length > pics.length) '[Картинок не показано: ${m.images.length - pics.length}]',
+    ].join('\n\n');
+    return {
+      'role': 'user',
+      'content': pics.isEmpty
+          ? text
+          : [
+              {'type': 'text', 'text': text.isEmpty ? 'Посмотри на картинку' : text},
+              for (final i in pics) _image(i),
+            ],
+    };
+  }
+
+  List<Json> _assistant(ChatMessage m, bool see, bool Function() take, Set<ToolCall> short) {
+    final pics = <(String, Uint8List)>[
+      if (see)
+        for (final c in m.calls)
+          for (final i in c.output?.images ?? const <Uint8List>[])
+            if (take()) (c.name, i),
+    ];
+    // размышления возвращаются только той модели, которая их написала
+    final same = m.model == _connection.model;
+    return [
+      {
+        'role': 'assistant',
+        'content': m.text.isEmpty && m.calls.isNotEmpty ? null : m.text,
+        if (same && m.reasoningDetails.isNotEmpty) 'reasoning_details': m.reasoningDetails,
+        if (same && m.reasoningField != null && m.calls.isNotEmpty) m.reasoningField!: m.reasoning,
+        if (m.calls.isNotEmpty)
+          'tool_calls': [
+            for (final c in m.calls)
+              {
+                'id': c.id,
+                'type': 'function',
+                'function': {'name': c.name, 'arguments': _validArgs(c)},
+                'extra_content': ?c.extra,
+              },
+          ],
+      },
+      for (final c in m.calls)
+        {
+          'role': 'tool',
+          'tool_call_id': c.id,
+          'content': [
+            _cut(c.output?.text ?? 'Прервано', short.contains(c) ? 400 : _maxToolText),
+            if (!see && (c.output?.images.isNotEmpty ?? false))
+              '[Картинка не показана: эта модель их не видит. Проверяй по тексту и числам.]',
+          ].join('\n'),
+        },
+      // картинку в ответе инструмента API не принимает — она идёт следом
+      if (pics.isNotEmpty)
+        {
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': 'Картинки от инструментов: ${{for (final p in pics) p.$1}.join(', ')}'},
+            for (final p in pics) _image(p.$2),
+          ],
+        },
+    ];
+  }
+
+  static String _cut(String s, int max) => s.length <= max ? s : '${s.substring(0, max)}\n[обрезано]';
+
+  /// Битый JSON в истории сервис не примет.
+  static String _validArgs(ToolCall c) {
+    try {
+      return c.arguments.trim().isEmpty ? '{}' : (jsonDecode(c.arguments) is Map ? c.arguments : '{}');
+    } on FormatException {
+      return '{}';
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancel?.cancel();
+    _decision?.complete(false);
+    _decision = null;
+    _tick?.cancel();
+    _disposed = true;
+    super.dispose();
+  }
+}

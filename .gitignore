@@ -1,0 +1,15 @@
+.dart_tool/
+build/
+pubspec.lock
+.flutter-plugins*
+.idea/
+*.iml
+
+# папки платформ примера создаёт `flutter create .`
+example/android/
+example/ios/
+example/linux/
+example/macos/
+example/web/
+example/windows/
+example/.metadata
