@@ -170,6 +170,9 @@ class ChatApi {
                   done.completeError(e);
                 } on FormatException {
                   // битая строка потока
+                } on Object catch (e) {
+                  // неожиданный вид ответа: иначе чат ждал бы конца потока впустую
+                  if (!done.isCompleted) done.completeError(e);
                 }
               },
               onError: (Object e) {
