@@ -1,5 +1,5 @@
 name: agent_client_protocol_chat
-description: Система ИИ-агента для приложения Flutter — агенты Agent Client Protocol и модели по ключу API, панель, инструменты приложения, управление снаружи, доступ с планшета.
+description: AI agent system for Flutter apps - Agent Client Protocol agents and OpenAI-compatible models, ready panel, app tools over MCP.
 version: 0.1.0
 publish_to: none
 
