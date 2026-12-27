@@ -33,6 +33,13 @@ class ChatProvider {
   static const custom = ChatProvider('custom', 'Свой адрес', '', needsKey: false);
 
   static const all = [openRouter, openAi, custom];
+  /// Чей это ключ, если видно по началу; null — непонятно.
+  static ChatProvider? byKey(String key) {
+    final k = ChatConnection.cleanKey(key);
+    if (k.startsWith('sk-or-')) return openRouter;
+    return k.startsWith('sk-proj-') || k.startsWith('sk-svcacct-') ? openAi : null;
+  }
+
   static ChatProvider byId(String? id) => all.firstWhere((p) => p.id == id, orElse: () => custom);
 }
 
@@ -96,6 +103,27 @@ class ChatConnection {
       tools: j['tools'] as bool?,
       contextLength: (j['context'] as num?)?.toInt(),
     );
+  }
+
+  /// Ключ без того, что цепляется при копировании: пробелов, переносов,
+  /// невидимых символов, кавычек и слова Bearer.
+  static String cleanKey(String s) => s
+      .replaceFirst(RegExp(r'^\s*(Authorization:\s*)?Bearer\s+', caseSensitive: false), '')
+      .replaceAll(RegExp('[\\s\u0000-\u001F\u007F-\u00A0\u00AD\u200B-\u200F\u2028-\u202F\u2060-\u2069\uFEFF"\'`«»“”‘’]'), '');
+
+  /// Что с ключом заведомо не так; null — на вид годится.
+  String? get keyProblem {
+    final k = cleanKey(apiKey);
+    if (k.isEmpty) return null;
+    if (k.contains('...') || RegExp('[…*•]').hasMatch(k)) {
+      return 'Это сокращённый ключ из списка. Целиком сервис показывает его один раз, при создании: создайте новый и скопируйте.';
+    }
+    if (RegExp(r'[^\x21-\x7E]').hasMatch(k)) return 'В ключе лишние символы: скопируйте его ещё раз';
+    final own = ChatProvider.byKey(k);
+    if (own != null && providerId != 'custom' && own.id != providerId) {
+      return 'Это ключ ${own.name}, а выбран сервис ${provider.name}';
+    }
+    return null;
   }
 
   /// Ключ в текст не попадает.

@@ -121,4 +121,49 @@ void main() {
     await t.pump();
     expect(t.widget<TextField>(find.byKey(const ValueKey('chatKey'))).controller!.text, '');
   });
+
+  testWidgets('ключ OpenRouter при выбранном OpenAI: сервис меняется сам, мусор вокруг ключа убирается', (t) async {
+    ChatConnection? got;
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(child: ConnectionForm(http: server, onSubmit: (x) => got = x)),
+        ),
+      ),
+    );
+    final key = 'sk-or-v1-${'0' * 64}';
+    await t.tap(find.text('OpenAI'));
+    await t.pump();
+    await t.enterText(find.byKey(const ValueKey('chatKey')), ' Bearer ${key.substring(0, 30)} \u200B${key.substring(30)}" ');
+    await t.pump();
+    expect(find.textContaining('Это ключ OpenRouter'), findsOneWidget);
+    await t.enterText(find.byKey(const ValueKey('chatModel')), 'free/one:free');
+    await t.ensureVisible(find.text('Подключить'));
+    await t.tap(find.text('Подключить'));
+    await t.pumpAndSettle();
+    expect((got!.providerId, got!.apiKey), ('openrouter', key));
+    // сокращённый ключ из списка на сайте
+    await t.enterText(find.byKey(const ValueKey('chatKey')), 'sk-or-v1-000...000');
+    await t.ensureVisible(find.text('Проверить'));
+    await t.tap(find.text('Проверить'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('сокращённый ключ'), findsOneWidget);
+  });
+
+  test('отказ по ключу называет сервис и неполный ключ', () async {
+    final api = ChatApi(
+      const ChatConnection(apiKey: 'sk-or-v1-0000', model: 'm'),
+      http: () => MockClient((_) async => h.Response('{"error":{"message":"User not found."}}', 401)),
+    );
+    await expectLater(
+      api.checkKey(),
+      throwsA(
+        isA<ChatApiException>().having(
+          (e) => e.detail,
+          'detail',
+          allOf(contains('Отказал OpenRouter: User not found.'), contains('скопирован не целиком'), isNot(contains('0000'))),
+        ),
+      ),
+    );
+  });
 }

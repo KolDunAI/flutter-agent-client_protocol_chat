@@ -64,8 +64,10 @@ class ChatApi {
 
   Uri _uri(String path) => Uri.parse('${connection.baseUrl}$path');
 
+  String get _key => ChatConnection.cleanKey(connection.apiKey);
+
   Map<String, String> get _headers => {
-    if (connection.apiKey.trim().isNotEmpty) 'Authorization': 'Bearer ${connection.apiKey.trim()}',
+    if (_key.isNotEmpty) 'Authorization': 'Bearer $_key',
   };
 
   Future<Json> _get(String path) async {
@@ -208,7 +210,7 @@ class ChatApi {
 
   /// Ключ не должен попасть на экран, даже если сервер его повторил.
   String _clean(String s) {
-    final k = connection.apiKey.trim();
+    final k = _key;
     final t = (k.isEmpty ? s : s.replaceAll(k, '•••')).trim();
     return t.length > 600 ? '${t.substring(0, 600)}…' : t;
   }
@@ -229,6 +231,17 @@ class ChatApi {
       }
     } on FormatException {
       if (body.trimLeft().startsWith('<')) detail = '';
+    }
+    if (status == 401) {
+      // кто отказал и что видно по самому ключу
+      final id = connection.providerId;
+      detail = [
+        'Отказал ${id == 'custom' ? Uri.parse(connection.baseUrl).host : connection.provider.name}: $detail',
+        ?connection.keyProblem,
+        if (_key.isEmpty) 'Ключ не введён.',
+        if (id == 'openrouter' && _key.startsWith('sk-or-v1-') && _key.length != 73)
+          'В ключе ${_key.length} символов, а у OpenRouter их 73: похоже, он скопирован не целиком.',
+      ].join('\n');
     }
     final after = int.tryParse(headers['retry-after'] ?? '');
     return describeError(status, _clean(detail), retryAfter: after == null ? null : Duration(seconds: after));

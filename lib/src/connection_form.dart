@@ -69,7 +69,7 @@ class _ConnectionFormState extends State<ConnectionForm> {
     return ChatConnection(
       providerId: _p.id,
       baseUrl: base,
-      apiKey: _key.text.trim(),
+      apiKey: ChatConnection.cleanKey(_key.text),
       model: id,
       vision: info?.vision ?? (_askVision ? _vision : (same ? old.vision : null)),
       tools: info?.tools ?? (same ? old.tools : null),
@@ -80,6 +80,16 @@ class _ConnectionFormState extends State<ConnectionForm> {
   /// OpenRouter сам сообщает, видит ли модель картинки; остальные — нет.
   bool get _askVision => _p != ChatProvider.openRouter;
 
+  /// Вставлен ключ другого сервиса — выбираем этот сервис.
+  void _keyChanged() => setState(() {
+    _ok = _error = null;
+    final own = ChatProvider.byKey(_key.text);
+    if (own == null || own == _p || _p == ChatProvider.custom) return;
+    _p = own;
+    _info = null;
+    _ok = 'Это ключ ${own.name}: выбрал этот сервис.';
+  });
+
   void _fail(String s) => setState(() {
     _error = s;
     _ok = null;
@@ -88,6 +98,7 @@ class _ConnectionFormState extends State<ConnectionForm> {
   Future<void> _check() async {
     final base = _base;
     if (base == null) return _fail('Введите адрес, например http://localhost:11434/v1');
+    if (_draft(base).keyProblem case final bad?) return _fail(bad);
     setState(() => _busy = true);
     try {
       final k = await ChatApi(_draft(base), http: widget.http).checkKey();
@@ -137,9 +148,7 @@ class _ConnectionFormState extends State<ConnectionForm> {
     final base = _base;
     if (base == null) return _fail('Введите адрес, например http://localhost:11434/v1');
     if (_p.needsKey && _key.text.trim().isEmpty) return _fail('Введите ключ');
-    if (RegExp(r'[^\x21-\x7E]').hasMatch(_key.text.trim())) {
-      return _fail('В ключе лишние символы: скопируйте его ещё раз');
-    }
+    if (_draft(base).keyProblem case final bad?) return _fail(bad);
     final id = _model.text.trim();
     if (id.isEmpty) return _fail('Введите название модели или выберите её из списка');
     if (_info?.id != id) {
@@ -212,7 +221,7 @@ class _ConnectionFormState extends State<ConnectionForm> {
               obscureText: _hide,
               autocorrect: false,
               enableSuggestions: false,
-              onChanged: (_) => setState(() => _ok = null),
+              onChanged: (_) => _keyChanged(),
               decoration: InputDecoration(
                 labelText: _p.needsKey ? 'Ключ API' : 'Ключ API (если нужен)',
                 suffixIcon: IconButton(
