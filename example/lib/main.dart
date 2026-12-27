@@ -10,7 +10,13 @@ import 'package:url_launcher/url_launcher.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final dir = await getApplicationSupportDirectory();
-  runApp(MaterialApp(home: NotesPage(dir: dir)));
+  runApp(
+    MaterialApp(
+      // всё, что ниже, агент увидит на снимке окна
+      builder: (_, child) => WindowShotRoot(child: child!),
+      home: NotesPage(dir: dir),
+    ),
+  );
 }
 
 /// Состояние приложения. Агент и кнопки на экране меняют его одинаково.
@@ -95,7 +101,7 @@ class _NotesPageState extends State<NotesPage> {
     store: store,
     workspace: folders,
     projectKey: 'notes',
-    tools: noteTools(notes),
+    tools: [...noteTools(notes), screenshotTool()],
     systemPrompt: 'Ты помогаешь вести заметки. Перед правкой прочитай список через list_notes.',
     contextProvider: () => 'Заметок: ${notes.items.length}',
   );

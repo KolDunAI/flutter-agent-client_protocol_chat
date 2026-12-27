@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../connection_form.dart';
 import '../markdown.dart';
+import '../window_shot.dart';
 import 'agent_bridge.dart';
 import 'agent_config.dart';
 import 'agent_system.dart';
@@ -83,10 +84,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
       final b = widget.bridge;
       return DialogBody(
         content: [
-          Text(
-            'Подходит любой агент с поддержкой Agent Client Protocol или любая модель по ключу API.',
-            style: muted,
-          ),
+          Text('Подходит любой агент с поддержкой Agent Client Protocol или любая модель по ключу API.', style: muted),
           const SectionLabel('Кто работает'),
           for (final x in a.agents)
             ListTile(
@@ -190,7 +188,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               for (final l in b.links.take(3))
                 Row(
                   children: [
-                    Expanded(child: ChatCode(l, maxHeight: 60)),
+                    Expanded(child: HiddenOnShot(child: ChatCode(l, maxHeight: 60))),
                     AgentButton(
                       icon: Icons.copy,
                       tooltip: 'Скопировать ссылку',
@@ -224,7 +222,10 @@ Future<void> _editLocal(BuildContext context, AgentSystem a, AgentUi ui, [AgentC
   fields: [
     ('Название', old?.name ?? ''),
     ('Команда', old == null ? '' : joinArgs([old.command, ...old.args])),
-    ('Переменные (ИМЯ=значение, по одной в строке)', old?.env.entries.map((e) => '${e.key}=${e.value}').join('\n') ?? ''),
+    (
+      'Переменные (ИМЯ=значение, по одной в строке)',
+      old?.env.entries.map((e) => '${e.key}=${e.value}').join('\n') ?? '',
+    ),
   ],
   onSave: (v) {
     final cmd = splitArgs(v[1]);
@@ -259,7 +260,8 @@ Future<void> editRemoteAgent(
   context,
   ui,
   title: 'Подключение по ссылке',
-  hint: 'Ссылка из ${a.app.title} на ПК: настройки агента → «Доступ с планшета». Подойдёт и другой сервер ACP по WebSocket, '
+  hint:
+      'Ссылка из ${a.app.title} на ПК: настройки агента → «Доступ с планшета». Подойдёт и другой сервер ACP по WebSocket, '
       'но без инструментов приложения.',
   fields: [
     ('Ссылка ws://…', old == null ? '' : '${old.url}${old.token.isEmpty ? '' : '#${Uri.encodeComponent(old.token)}'}'),
@@ -285,34 +287,30 @@ Future<void> editRemoteAgent(
 );
 
 /// Подключить модель по ключу API; новая сразу становится выбранной.
-Future<void> editApiAgent(
-  BuildContext context,
-  AgentSystem a, {
-  AgentConfig? old,
-  AgentUi ui = const AgentUi(),
-}) => ui.show<void>(
-  context,
-  'Агент по ключу API',
-  Builder(
-    builder: (ctx) => ConnectionForm(
-      initial: old?.api,
-      http: a.chatHttp,
-      submitLabel: old == null ? 'Подключить' : 'Сохранить',
-      keyNote:
-          'Ключ хранится в настройках приложения на этом устройстве и отправляется только выбранному сервису. '
-          'Туда же уходят ваши сообщения и данные, которые агент получает от приложения.',
-      dialogBuilder: ui.dialogBuilder,
-      onLink: ui.openUrl == null ? null : (u) => unawaited(ui.openUrl!(Uri.parse(u))),
-      onCancel: () => Navigator.pop(ctx),
-      onSubmit: (c) {
-        Navigator.pop(ctx);
-        final x = AgentConfig.byKey(old?.id ?? 'api-${DateTime.now().millisecondsSinceEpoch}', c);
-        a.saveAgent(x);
-        if (old == null) unawaited(a.select(x));
-      },
-    ),
-  ),
-);
+Future<void> editApiAgent(BuildContext context, AgentSystem a, {AgentConfig? old, AgentUi ui = const AgentUi()}) =>
+    ui.show<void>(
+      context,
+      'Агент по ключу API',
+      Builder(
+        builder: (ctx) => ConnectionForm(
+          initial: old?.api,
+          http: a.chatHttp,
+          submitLabel: old == null ? 'Подключить' : 'Сохранить',
+          keyNote:
+              'Ключ хранится в настройках приложения на этом устройстве и отправляется только выбранному сервису. '
+              'Туда же уходят ваши сообщения и данные, которые агент получает от приложения.',
+          dialogBuilder: ui.dialogBuilder,
+          onLink: ui.openUrl == null ? null : (u) => unawaited(ui.openUrl!(Uri.parse(u))),
+          onCancel: () => Navigator.pop(ctx),
+          onSubmit: (c) {
+            Navigator.pop(ctx);
+            final x = AgentConfig.byKey(old?.id ?? 'api-${DateTime.now().millisecondsSinceEpoch}', c);
+            a.saveAgent(x);
+            if (old == null) unawaited(a.select(x));
+          },
+        ),
+      ),
+    );
 
 Future<void> _form(
   BuildContext context,
@@ -353,18 +351,23 @@ class _FormDialogState extends State<_FormDialog> {
       for (final (i, f) in widget.fields.indexed)
         Padding(
           padding: const EdgeInsets.only(top: 10),
-          child: TextField(
-            controller: _c[i],
-            autofocus: i == 0,
-            minLines: 1,
-            maxLines: f.$1.contains('строке') ? 4 : 1,
-            decoration: InputDecoration(labelText: f.$1),
+          child: HiddenOnShot(
+            child: TextField(
+              controller: _c[i],
+              autofocus: i == 0,
+              minLines: 1,
+              maxLines: f.$1.contains('строке') ? 4 : 1,
+              decoration: InputDecoration(labelText: f.$1),
+            ),
           ),
         ),
       if (_error != null)
         Padding(
           padding: const EdgeInsets.only(top: 8),
-          child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          // в тексте может быть строка с ключом
+          child: HiddenOnShot(
+            child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          ),
         ),
     ],
     actions: [

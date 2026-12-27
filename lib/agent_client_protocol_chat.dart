@@ -3,7 +3,7 @@
 /// Целиком: [AgentSystem] и панель [AgentPanel] — агенты по Agent Client
 /// Protocol и модели по ключу API в одном месте, с инструментами приложения.
 /// [AcpBridge] пускает к агенту на ПК планшет, [AppControl] даёт вызывать
-/// инструменты приложения снаружи.
+/// инструменты приложения снаружи, [screenshotTool] показывает агенту окно.
 ///
 /// Только чат по ключу API: [AgentChatController] и [AgentChatView].
 library;
@@ -32,3 +32,4 @@ export 'src/markdown.dart' show ChatMarkdown, ChatCode;
 export 'src/message.dart';
 export 'src/model_picker.dart';
 export 'src/models.dart';
+export 'src/window_shot.dart';

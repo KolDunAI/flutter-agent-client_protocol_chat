@@ -1,6 +1,6 @@
 name: agent_client_protocol_chat
 description: AI agent system for Flutter apps - Agent Client Protocol agents and OpenAI-compatible models, ready panel, app tools over MCP.
-version: 0.1.0
+version: 0.2.0
 publish_to: none
 
 environment:

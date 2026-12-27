@@ -7,6 +7,7 @@ import 'connection.dart';
 import 'dialogs.dart';
 import 'model_picker.dart';
 import 'models.dart';
+import 'window_shot.dart';
 
 /// Форма подключения: сервис, ключ, название модели.
 class ConnectionForm extends StatefulWidget {
@@ -136,7 +137,9 @@ class _ConnectionFormState extends State<ConnectionForm> {
     final base = _base;
     if (base == null) return _fail('Введите адрес, например http://localhost:11434/v1');
     if (_p.needsKey && _key.text.trim().isEmpty) return _fail('Введите ключ');
-    if (RegExp(r'[^\x21-\x7E]').hasMatch(_key.text.trim())) return _fail('В ключе лишние символы: скопируйте его ещё раз');
+    if (RegExp(r'[^\x21-\x7E]').hasMatch(_key.text.trim())) {
+      return _fail('В ключе лишние символы: скопируйте его ещё раз');
+    }
     final id = _model.text.trim();
     if (id.isEmpty) return _fail('Введите название модели или выберите её из списка');
     if (_info?.id != id) {
@@ -202,19 +205,21 @@ class _ConnectionFormState extends State<ConnectionForm> {
             ),
           ],
           gap,
-          TextField(
-            key: const ValueKey('chatKey'),
-            controller: _key,
-            obscureText: _hide,
-            autocorrect: false,
-            enableSuggestions: false,
-            onChanged: (_) => setState(() => _ok = null),
-            decoration: InputDecoration(
-              labelText: _p.needsKey ? 'Ключ API' : 'Ключ API (если нужен)',
-              suffixIcon: IconButton(
-                icon: Icon(_hide ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 20),
-                tooltip: _hide ? 'Показать ключ' : 'Скрыть ключ',
-                onPressed: () => setState(() => _hide = !_hide),
+          HiddenOnShot(
+            child: TextField(
+              key: const ValueKey('chatKey'),
+              controller: _key,
+              obscureText: _hide,
+              autocorrect: false,
+              enableSuggestions: false,
+              onChanged: (_) => setState(() => _ok = null),
+              decoration: InputDecoration(
+                labelText: _p.needsKey ? 'Ключ API' : 'Ключ API (если нужен)',
+                suffixIcon: IconButton(
+                  icon: Icon(_hide ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 20),
+                  tooltip: _hide ? 'Показать ключ' : 'Скрыть ключ',
+                  onPressed: () => setState(() => _hide = !_hide),
+                ),
               ),
             ),
           ),
@@ -259,7 +264,10 @@ class _ConnectionFormState extends State<ConnectionForm> {
               child: Text(_error!, style: TextStyle(fontSize: 13, color: cs.error)),
             ),
           if (_ok != null)
-            Padding(padding: const EdgeInsets.only(top: 8), child: Text(_ok!, style: const TextStyle(fontSize: 13))),
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(_ok!, style: const TextStyle(fontSize: 13)),
+            ),
           gap,
           Wrap(
             alignment: WrapAlignment.end,
