@@ -17,6 +17,7 @@ import 'agent_items.dart';
 import 'agent_settings.dart';
 import 'agent_system.dart';
 import 'app_control.dart';
+import 'chat_history_view.dart';
 import 'terminals.dart';
 import 'ui_kit.dart';
 
@@ -124,12 +125,6 @@ class _AgentPanelState extends State<AgentPanel> {
 
   void _settings() => showAgentSettings(context, a, ui: ui, bridge: widget.bridge, control: widget.control);
 
-  Future<void> _clearChat() async {
-    final chat = a.chat;
-    if (chat == null || chat.messages.isEmpty) return;
-    if (await ui.confirm(context, 'Начать новый разговор?', const Text('Этот разговор удалится.'), 'Начать')) chat.clear();
-  }
-
   Widget _chatView(BuildContext context) => AgentChatView(
     key: ObjectKey(a.chat),
     controller: a.chat!,
@@ -179,7 +174,6 @@ class _AgentPanelState extends State<AgentPanel> {
 
   Widget _header(BuildContext context) {
     final p = Theme.of(context).colorScheme;
-    final c = a.client;
     return Row(
       children: [
         Expanded(
@@ -187,7 +181,7 @@ class _AgentPanelState extends State<AgentPanel> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                a.sessionTitle.isNotEmpty ? a.sessionTitle : 'Агент',
+                a.currentChatTitle.isNotEmpty ? a.currentChatTitle : 'Агент',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: p.onSurface),
@@ -206,25 +200,17 @@ class _AgentPanelState extends State<AgentPanel> {
             ],
           ),
         ),
-        if (a.chat != null)
+        if (a.chat != null || a.state == AgentState.ready)
           AgentButton(
             icon: Icons.add_comment_outlined,
             tooltip: 'Новый разговор',
-            onPressed: _clearChat,
+            onPressed: a.busy ? null : a.newChat,
           ),
-        if (a.state == AgentState.ready) ...[
-          AgentButton(
-            icon: Icons.add_comment_outlined,
-            tooltip: 'Новый разговор',
-            onPressed: a.busy ? null : () => a.openSession(null),
-          ),
-          if (c?.canList ?? false)
-            AgentButton(
-              icon: Icons.history,
-              tooltip: 'Прошлые разговоры',
-              onPressed: a.busy ? null : () => showAgentHistory(context, a, ui: ui),
-            ),
-        ],
+        AgentButton(
+          icon: Icons.history,
+          tooltip: 'История разговоров',
+          onPressed: () => showAgentHistory(context, a, ui: ui),
+        ),
         AgentButton(
           icon: Icons.tune,
           tooltip: 'Настройки агента',
@@ -400,7 +386,7 @@ class _AgentPanelState extends State<AgentPanel> {
               return Padding(
                 key: ObjectKey(it),
                 padding: const EdgeInsets.only(top: 10),
-                child: _AgentItemView(a: a, ui: ui, item: it, last: i == 1),
+                child: AgentItemView(a: a, ui: ui, item: it, last: i == 1),
               );
             },
           ),
@@ -654,18 +640,19 @@ class _AgentPanelState extends State<AgentPanel> {
 
 // ---------------------------------------------------------------------------
 
-class _AgentItemView extends StatefulWidget {
-  const _AgentItemView({required this.a, required this.ui, required this.item, required this.last});
+/// Одно сообщение, действие или план.
+class AgentItemView extends StatefulWidget {
+  const AgentItemView({super.key, required this.a, required this.ui, required this.item, required this.last});
   final AgentSystem a;
   final AgentUi ui;
   final AgentItem item;
   final bool last;
 
   @override
-  State<_AgentItemView> createState() => _AgentItemViewState();
+  State<AgentItemView> createState() => _ItemViewState();
 }
 
-class _AgentItemViewState extends State<_AgentItemView> {
+class _ItemViewState extends State<AgentItemView> {
   bool? _open;
 
   void _link(String s) {

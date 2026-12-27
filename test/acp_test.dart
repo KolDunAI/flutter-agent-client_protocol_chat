@@ -45,6 +45,9 @@ class FakeAgent {
   late final RpcPeer peer;
   final int version;
   bool auth;
+
+  /// Агент не помнит прошлых сеансов.
+  bool forgot = false;
   final calls = <(String, J)>[];
   final cancelled = Completer<void>();
   Future<String> Function(FakeAgent a, J p)? onPrompt;
@@ -80,6 +83,8 @@ class FakeAgent {
       case 'session/new':
         if (auth) throw const RpcError(RpcError.authRequired, 'auth');
         return {'sessionId': 's1'};
+      case 'session/load' when forgot:
+        throw const RpcError(RpcError.internal, 'нет такого');
       case 'session/load':
         update({
           'sessionUpdate': 'user_message_chunk',
