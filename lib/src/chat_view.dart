@@ -99,7 +99,10 @@ class _AgentChatViewState extends State<AgentChatView> {
         http: c.http,
         onPicked: (id, info) {
           Navigator.pop(ctx);
+          // запрос, на который прежняя модель ответила ошибкой, уходит новой
+          final again = c.error != null;
           c.connection = c.connection.withModel(id, info);
+          if (again) unawaited(c.retry());
         },
       ),
     ),
@@ -187,7 +190,24 @@ class _AgentChatViewState extends State<AgentChatView> {
             );
           }
           final e = c.error;
-          if (e == null) return const SizedBox.shrink();
+          if (e == null) {
+            if (!c.unanswered || !c.connection.isReady) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text('Последний запрос остался без ответа.', style: small),
+                  TextButton.icon(
+                    onPressed: c.retry,
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('Отправить снова'),
+                  ),
+                ],
+              ),
+            );
+          }
           return Padding(
             padding: const EdgeInsets.only(top: 10),
             child: Column(

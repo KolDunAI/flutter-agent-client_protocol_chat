@@ -112,6 +112,17 @@ class AgentChatController extends ChangeNotifier {
   /// Можно продолжить с того места, где ход оборвался.
   bool get canRetry => !busy && messages.any((m) => m.role == ChatRole.user);
 
+  /// Последний ход оборвался ошибкой, которую уже убрала смена подключения.
+  bool _broken = false;
+
+  /// Последний запрос человека остался без ответа: ошибка, остановка или
+  /// приложение закрыли. Его можно отправить снова через [retry].
+  bool get unanswered {
+    if (busy) return false;
+    final last = messages.where((m) => m.role != ChatRole.notice).lastOrNull;
+    return last != null && (_broken || last.role == ChatRole.user || last.calls.isNotEmpty);
+  }
+
   Future<void> retry() async {
     if (!canRetry) return;
     _pictureLimit = _keepImages;
@@ -138,6 +149,7 @@ class AgentChatController extends ChangeNotifier {
   void clear() {
     stop();
     messages.clear();
+    _broken = false;
     _pictureLimit = _keepImages;
     error = null;
     contextTokens = 0;
@@ -150,6 +162,7 @@ class AgentChatController extends ChangeNotifier {
 
   void restoreHistory(Object? json) {
     if (busy) return;
+    _broken = false;
     messages
       ..clear()
       ..addAll([for (final j in (json is List ? json : const [])) ?ChatMessage.fromJson(j)]);
@@ -183,6 +196,7 @@ class AgentChatController extends ChangeNotifier {
       // непредвиденный сбой тоже виден в чате, а не обрывает его молча
       error = ChatApiException('Сбой в чате', detail: '$e');
     } finally {
+      _broken = error != null;
       status = null;
       if (identical(_cancel, cancel)) _cancel = null;
       notifyListeners();
@@ -193,6 +207,12 @@ class AgentChatController extends ChangeNotifier {
   Future<ChatMessage> _answer(CancelToken cancel) async {
     final conn = _connection;
     final api = ChatApi(conn, http: http);
+    if (conn.vision == false && messages.lastWhere((m) => m.role == ChatRole.user).images.isNotEmpty) {
+      throw const ChatApiException(
+        'Эта модель не видит картинок',
+        detail: 'К запросу приложена картинка. Выберите модель, которая их видит: запрос уйдёт ей сам.',
+      );
+    }
     var body = buildRequest();
     final limit = _pictureLimit;
     ChatApiException? refused; // отказ, после которого убраны картинки
