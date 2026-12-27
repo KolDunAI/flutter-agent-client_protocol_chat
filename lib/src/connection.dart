@@ -99,7 +99,9 @@ class ChatConnection {
       baseUrl: j['baseUrl'] as String,
       apiKey: '${j['key'] ?? ''}',
       model: '${j['model'] ?? ''}',
-      vision: j['vision'] as bool?,
+      // «не видит» верно только из каталога OpenRouter: для других сервисов
+      // прежняя форма писала так всем, у кого не отметили галочку
+      vision: j['vision'] == false && j['provider'] != 'openrouter' ? null : j['vision'] as bool?,
       tools: j['tools'] as bool?,
       contextLength: (j['context'] as num?)?.toInt(),
     );

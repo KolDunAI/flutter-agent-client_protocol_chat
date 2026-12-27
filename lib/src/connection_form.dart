@@ -45,7 +45,6 @@ class _ConnectionFormState extends State<ConnectionForm> {
   late final _url = TextEditingController(text: _p == ChatProvider.custom ? widget.initial?.baseUrl : '');
   ModelInfo? _info;
   bool _hide = true, _busy = false;
-  late bool _vision = widget.initial?.vision ?? false;
   String? _error, _ok;
 
   /// Название, про которое уже предупредили.
@@ -71,14 +70,11 @@ class _ConnectionFormState extends State<ConnectionForm> {
       baseUrl: base,
       apiKey: ChatConnection.cleanKey(_key.text),
       model: id,
-      vision: info?.vision ?? (_askVision ? _vision : (same ? old.vision : null)),
+      vision: info?.vision ?? (same ? old.vision : null),
       tools: info?.tools ?? (same ? old.tools : null),
       contextLength: info?.context ?? (same ? old.contextLength : null),
     );
   }
-
-  /// OpenRouter сам сообщает, видит ли модель картинки; остальные — нет.
-  bool get _askVision => _p != ChatProvider.openRouter;
 
   /// Вставлен ключ другого сервиса — выбираем этот сервис.
   void _keyChanged() => setState(() {
@@ -135,7 +131,6 @@ class _ConnectionFormState extends State<ConnectionForm> {
               _model.text = id;
               _info = info;
               _error = null;
-              if (info?.vision != null) _vision = info!.vision!;
             });
           },
         ),
@@ -259,14 +254,6 @@ class _ConnectionFormState extends State<ConnectionForm> {
               ),
             ),
           ),
-          if (_askVision)
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _vision,
-              onChanged: (v) => setState(() => _vision = v ?? false),
-              title: const Text('Модель видит картинки'),
-              subtitle: const Text('Если это не так, сервис вернёт ошибку'),
-            ),
           if (_error != null)
             Padding(
               padding: const EdgeInsets.only(top: 8),

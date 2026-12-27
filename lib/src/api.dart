@@ -19,7 +19,13 @@ class ChatApiException implements Exception {
   final Duration? retryAfter;
 
   /// Стоит ли повторить тот же запрос.
-  bool get temporary => status == 429 || status == 408 || (status != null && status! >= 500);
+  bool get temporary => status == 429 || status == 408 || (status != null && status! >= 500) || _saysTemporary(status, detail);
+
+  /// Сбой поставщика за посредником приходит с любым кодом, даже 400, и узнать
+  /// его можно только по словам: «… is temporarily unavailable».
+  static bool _saysTemporary(int? status, String detail) =>
+      !const [401, 402, 403].contains(status) &&
+      RegExp(r'temporar(y|ily)|overloaded|try again', caseSensitive: false).hasMatch(detail);
 
   @override
   String toString() => detail.isEmpty ? message : '$message\n$detail';
@@ -224,11 +230,7 @@ class ChatApi {
       final j = jsonDecode(body);
       final e = j is Map ? j['error'] ?? j : null;
       if (e is Map) {
-        final meta = e['metadata'];
-        detail = [
-          '${e['message'] ?? ''}',
-          if (meta is Map && meta['raw'] is String) '${meta['raw']}',
-        ].where((x) => x.isNotEmpty).join('\n');
+        detail = _errorText(e);
       } else if (e is String) {
         detail = e;
       }
@@ -250,8 +252,18 @@ class ChatApi {
     return describeError(status, _clean(detail), retryAfter: after == null ? null : Duration(seconds: after));
   }
 
+  /// Что ответил посредник и, если есть, сам поставщик модели.
+  static String _errorText(Map<Object?, Object?> e) {
+    final meta = e['metadata'];
+    return [
+      '${e['message'] ?? ''}',
+      if (meta is Map && meta['raw'] != null) meta['raw'] is String ? '${meta['raw']}' : jsonEncode(meta['raw']),
+    ].where((x) => x.isNotEmpty).join('\n');
+  }
+
   static ChatApiException describeError(int? status, String detail, {Duration? retryAfter}) => ChatApiException(
     switch (status) {
+      400 || 404 || 422 || null when ChatApiException._saysTemporary(status, detail) => 'У сервиса временный сбой',
       400 || 422 => 'Сервис не принял запрос',
       401 => 'Ключ не подошёл: проверьте его в настройках',
       402 => 'На счёте не хватает средств',
@@ -281,7 +293,7 @@ class _Accumulator {
     final err = j['error'];
     if (err != null) {
       final code = err is Map ? int.tryParse('${err['code']}') : null;
-      throw ChatApi.describeError(code, err is Map ? '${err['message'] ?? ''}' : '$err');
+      throw ChatApi.describeError(code, err is Map ? ChatApi._errorText(err) : '$err');
     }
     final u = j['usage'];
     if (u is Map) {

@@ -113,7 +113,9 @@ class AgentChatController extends ChangeNotifier {
   bool get canRetry => !busy && messages.any((m) => m.role == ChatRole.user);
 
   Future<void> retry() async {
-    if (canRetry) await _run();
+    if (!canRetry) return;
+    _pictureLimit = _keepImages;
+    await _run();
   }
 
   void stop() {
@@ -214,7 +216,7 @@ class AgentChatController extends ChangeNotifier {
         }
         if (refused != null) {
           final note = _pictureLimit > 0
-              ? 'Сервис не принял столько картинок сразу. Модель видит только одну, самую новую.'
+              ? 'Сервис не принял столько картинок сразу. Теперь модель видит только одну: последнюю приложенную, а если её нет — последний снимок.'
               : 'Сервис не принял картинки, модель ответила без них. Можно выбрать другую модель.';
           messages.insert(
             messages.indexOf(m),
@@ -239,6 +241,18 @@ class AgentChatController extends ChangeNotifier {
             // картинки остаются в истории, и без этого отказ повторялся бы вечно
             refused ??= e;
             _pictureLimit = _picturesSent > 1 ? 1 : 0;
+            if (_pictureLimit == 0 && messages.lastWhere((m) => m.role == ChatRole.user).images.isNotEmpty) {
+              // просьба без своей картинки бессмысленна: не строим вслепую
+              throw ChatApiException(
+                'Сервис отклонил запрос с картинкой',
+                status: refused.status,
+                detail: [
+                  refused.message,
+                  if (refused.detail.isNotEmpty) refused.detail,
+                  'Модель её не увидела. Повторите, выберите другую модель или опишите словами.',
+                ].join('\n'),
+              );
+            }
             body = buildRequest();
             attempt = -1;
             status = 'Сервис не принял картинки. Повторяю…';
@@ -248,6 +262,17 @@ class AgentChatController extends ChangeNotifier {
           if (refused != null) {
             _pictureLimit = limit; // дело было не в картинках
             if (e is ChatApiException) throw refused;
+          }
+          if (e is ChatApiException && e.temporary && _picturesSent > 0) {
+            throw ChatApiException(
+              e.message,
+              status: e.status,
+              retryAfter: e.retryAfter,
+              detail: [
+                if (e.detail.isNotEmpty) e.detail,
+                'Картинка осталась в разговоре. Нажмите «Повторить» чуть позже или выберите другую модель.',
+              ].join('\n'),
+            );
           }
           rethrow;
         }
@@ -307,10 +332,33 @@ class AgentChatController extends ChangeNotifier {
   int _pictureLimit = _keepImages;
   int _picturesSent = 0;
 
+  /// Похоже ли, что отказ из-за картинок. Временный сбой сюда не входит:
+  /// иначе модель ответила бы, так и не увидев исправную картинку.
   static bool _mayBePictures(ChatApiException e) =>
-      const [400, 404, 408, 413, 415, 422].contains(e.status) || (e.status ?? 0) >= 500;
+      !e.temporary && const [400, 404, 413, 415, 422].contains(e.status);
 
   static const _maxToolText = 60000;
+
+  /// Какие картинки уйдут в модель: (сообщение или вызов, номер в нём).
+  /// Сначала приложенные человеком: по ним идёт работа, и снимки модели не
+  /// должны их вытеснять. Для самого свежего снимка остаётся одно место.
+  Set<(Object, int)> _choosePictures(List<ChatMessage> list) {
+    // неизвестно, видит ли модель картинки, — пробуем: отказ покажет чат
+    final limit = _connection.vision == false ? 0 : _pictureLimit;
+    final own = [
+      for (final m in list.reversed)
+        for (var k = m.images.length - 1; k >= 0; k--) (m as Object, k),
+    ];
+    final shots = [
+      for (final m in list.reversed)
+        for (final c in m.calls.reversed)
+          for (var k = (c.output?.images.length ?? 0) - 1; k >= 0; k--) (c as Object, k),
+    ];
+    final first = own.take(limit > 1 && shots.isNotEmpty ? limit - 1 : limit).toList();
+    final out = {...first, ...shots.take(limit - first.length)};
+    _picturesSent = out.length;
+    return out;
+  }
 
   /// История в формате chat/completions, урезанная под контекст модели.
   @visibleForTesting
@@ -332,21 +380,11 @@ class AgentChatController extends ChangeNotifier {
         short.addAll(calls.take(math.max(0, calls.length - 6)));
       }
     }
-    final see = _connection.vision ?? false;
-    var left = _pictureLimit;
-    _picturesSent = 0;
-    bool take() {
-      if (left <= 0) return false;
-      left--;
-      _picturesSent++;
-      return true;
-    }
-
-    final out = <Json>[];
-    // с конца: свежие картинки важнее
-    for (final m in list.reversed) {
-      out.insertAll(0, m.role == ChatRole.user ? [_user(m, see, take)] : _assistant(m, see, take, short));
-    }
+    final pics = _choosePictures(list);
+    final out = [
+      for (final m in list)
+        if (m.role == ChatRole.user) _user(m, pics) else ..._assistant(m, pics, short),
+    ];
     return [
       if (systemPrompt.isNotEmpty) {'role': 'system', 'content': systemPrompt},
       ...out,
@@ -371,8 +409,8 @@ class AgentChatController extends ChangeNotifier {
     };
   }
 
-  static Json _user(ChatMessage m, bool see, bool Function() take) {
-    final pics = [if (see) for (final i in m.images.reversed) if (take()) i].reversed.toList();
+  static Json _user(ChatMessage m, Set<(Object, int)> chosen) {
+    final pics = [for (final (k, i) in m.images.indexed) if (chosen.contains((m, k))) i];
     final text = [
       ?m.context,
       if (m.text.isNotEmpty) m.text,
@@ -389,13 +427,13 @@ class AgentChatController extends ChangeNotifier {
     };
   }
 
-  List<Json> _assistant(ChatMessage m, bool see, bool Function() take, Set<ToolCall> short) {
-    final pics = <(String, Uint8List)>[
-      if (see)
-        for (final c in m.calls.reversed)
-          for (final i in (c.output?.images ?? const <Uint8List>[]).reversed)
-            if (take()) (c.name, i),
-    ].reversed.toList();
+  List<Json> _assistant(ChatMessage m, Set<(Object, int)> chosen, Set<ToolCall> short) {
+    final pics = [
+      for (final c in m.calls)
+        for (final (k, i) in (c.output?.images ?? const <Uint8List>[]).indexed)
+          if (chosen.contains((c, k))) (c.name, i),
+    ];
+    bool hidden(ToolCall c) => (c.output?.images.isNotEmpty ?? false) && !chosen.contains((c, c.output!.images.length - 1));
     // размышления возвращаются только той модели, которая их написала
     final same = m.model == _connection.model;
     return [
@@ -421,8 +459,10 @@ class AgentChatController extends ChangeNotifier {
           'tool_call_id': c.id,
           'content': [
             _cut(c.output?.text ?? 'Прервано', short.contains(c) ? 400 : _maxToolText),
-            if (!see && (c.output?.images.isNotEmpty ?? false))
-              '[Картинка не показана: эта модель их не видит. Проверяй по тексту и числам.]',
+            if (hidden(c))
+              _pictureLimit == 0 || _connection.vision == false
+                  ? '[Картинка не показана: эта модель их не видит. Проверяй по тексту и числам.]'
+                  : '[Старая картинка убрана из разговора. Нужна снова — вызови инструмент ещё раз.]',
           ].join('\n'),
         },
       // картинку в ответе инструмента API не принимает — она идёт следом
