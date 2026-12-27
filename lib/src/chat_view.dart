@@ -66,9 +66,12 @@ class _AgentChatViewState extends State<AgentChatView> {
     super.dispose();
   }
 
+  /// Картинка приложена, а модель их точно не видит: молча терять её нельзя.
+  bool get _blind => _images.isNotEmpty && c.connection.vision == false;
+
   void _send() {
     final t = _text.text;
-    if (c.busy || !c.connection.isReady || (t.trim().isEmpty && _images.isEmpty)) return;
+    if (c.busy || !c.connection.isReady || _blind || (t.trim().isEmpty && _images.isEmpty)) return;
     unawaited(c.send(t, images: _images));
     setState(() {
       _text.clear();
@@ -245,15 +248,15 @@ class _AgentChatViewState extends State<AgentChatView> {
   Widget _composer(ColorScheme cs) {
     final conn = c.connection;
     final small = TextStyle(fontSize: 12, color: cs.onSurfaceVariant);
-    final blind = _images.isNotEmpty && conn.vision != true;
-    final can = !c.busy && conn.isReady;
+    final blind = _blind;
+    final can = !c.busy && conn.isReady && !blind;
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (_attachError != null) Text(_attachError!, style: small.copyWith(color: cs.error)),
-          if (blind) Text('Эта модель не видит картинок: выберите другую или опишите словами.', style: small),
+          if (blind) Text('Эта модель не видит картинок. Выберите другую или уберите картинку.', style: small.copyWith(color: cs.error)),
           if (_images.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 6),

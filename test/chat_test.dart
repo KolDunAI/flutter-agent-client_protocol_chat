@@ -113,7 +113,7 @@ void main() {
     expect((m[3] as Map)['tool_call_id'], 'a');
     expect(jsonEncode(m[4]), contains('data:image/png;base64,'));
     // другой модели чужие размышления не отдаём, слепой — картинки
-    c.connection = conn.withModel('other');
+    c.connection = conn.withModel('other', const ModelInfo('other', vision: false));
     final again = jsonEncode(c.buildRequest());
     expect(again, isNot(contains('reasoning')));
     expect(again, isNot(contains('image_url')));
@@ -268,42 +268,115 @@ void main() {
       h.StreamedResponse(Stream.value(utf8.encode('{"error":{"message":"$why"}}')), code);
   h.StreamedResponse say(String t) => sse([delta({'content': t})]);
 
-  test('сервис не принял картинки: их становится меньше, и разговор идёт дальше', () async {
-    final s = Script([
-      () => refuse(400, 'too many images'),
-      () => say('вижу одну'),
-      () => say('дальше'),
-      () => refuse(400, 'no images'),
-      () => say('без картинок'),
-      () => say('ещё'),
-    ]);
+  final jpg = Uint8List.fromList([0xFF, 0xD8, 7, 7]);
+  h.StreamedResponse draw() => sse([
+    delta({
+      'tool_calls': [
+        {
+          'index': 0,
+          'id': 'a',
+          'function': {'name': 'draw', 'arguments': '{"n":1}'},
+        },
+      ],
+    }),
+  ]);
+
+  test('много картинок: остаётся последняя приложенная, и разговор идёт дальше', () async {
+    final s = Script([() => refuse(400, 'too many images'), () => say('вижу одну'), () => say('дальше')]);
     final c = make(s);
-    await c.send('смотри', images: [png, png, Uint8List.fromList([0xFF, 0xD8, 7, 7])]);
+    await c.send('смотри', images: [png, png, jpg]);
     expect(c.error, isNull);
     expect([for (final m in c.messages) m.role], [ChatRole.user, ChatRole.notice, ChatRole.assistant]);
     expect(c.messages[1].text, contains('too many images'));
     expect(jsonEncode(s.requests[1]), contains('data:image/jpeg'), reason: 'остаётся самая новая');
     await c.send('а теперь');
-    await c.send('новая', images: [png]);
+    expect([for (final r in s.requests) pictures(r)], [3, 1, 1]);
+  });
+
+  test('картинку не приняли: модель не отвечает вслепую, разговор не сломан, повтор шлёт её снова', () async {
+    final s = Script([
+      () => refuse(400, 'no images'),
+      () => refuse(400, 'no images'),
+      () => say('без неё'),
+      () => say('вижу'),
+    ]);
+    final c = make(s);
+    await c.send('гитара по фото', images: [jpg]);
+    expect(c.error!.message, contains('с картинкой'));
+    expect(c.error!.detail, contains('no images'));
+    await c.retry();
+    expect(c.error, isNotNull);
+    await c.send('ладно, словами');
     expect(c.error, isNull);
-    await c.send('и ещё');
-    expect(c.messages.last.text, 'ещё');
-    expect([for (final r in s.requests) pictures(r)], [3, 1, 1, 1, 0, 0]);
+    await c.send('новая', images: [jpg]);
+    expect(c.messages.last.text, 'вижу');
+    expect([for (final r in s.requests) pictures(r)], [1, 1, 0, 1]);
+  });
+
+  // Ответ OpenRouter с живой проверки: сломана проверка у поставщика, а не картинка.
+  const outage = {
+    'message': 'Provider returned error',
+    'metadata': {'raw': '{"error":{"message":"content safety screening is temporarily unavailable"}}'},
+  };
+  final outages = <String, h.StreamedResponse Function()>{
+    for (final code in [400, 502, 503])
+      'код $code': () => h.StreamedResponse(Stream.value(utf8.encode(jsonEncode({'error': outage}))), code),
+    'внутри потока 200': () => sse([
+      {
+        'error': {...outage, 'code': 'provider_error'},
+      },
+    ]),
+    'внутри ответа 200': () => h.StreamedResponse(
+      Stream.value(utf8.encode(jsonEncode({'error': {...outage, 'code': 400}}))),
+      200,
+      headers: {'content-type': 'application/json'},
+    ),
+  };
+  outages.forEach((name, fail) {
+    test('временный сбой, $name: картинка остаётся, вслепую модель не отвечает', () async {
+      final s = Script([fail, fail, fail, () => say('вижу'), () => say('помню')]);
+      final c = make(s);
+      await c.send('гитара по фото', images: [jpg]);
+      expect(c.error!.message, 'У сервиса временный сбой');
+      expect(c.error!.detail, allOf(contains('safety screening'), contains('Повторить')));
+      expect(c.messages.single.role, ChatRole.user);
+      await c.retry();
+      expect(c.messages.last.text, 'вижу');
+      await c.send('дальше');
+      expect([for (final r in s.requests) pictures(r)], [1, 1, 1, 1, 1]);
+    });
+  });
+
+  test('снимки инструментов не вытесняют фото человека', () async {
+    final s = Script([for (var i = 0; i < 6; i++) draw, () => say('готово')]);
+    final c = make(s);
+    await c.send('гитара по фото', images: [jpg]);
+    for (final r in s.requests) {
+      expect('data:image/jpeg'.allMatches(jsonEncode(r)).length, 1);
+    }
+    expect(pictures(s.requests.last), 4);
+    expect(jsonEncode(s.requests.last), contains('Старая картинка убрана'));
+  });
+
+  test('видит ли модель картинки, неизвестно: картинка уходит', () async {
+    for (final saved in [
+      {'provider': 'custom', 'baseUrl': 'https://openrouter.ai/api/v1', 'key': 'sk-test', 'model': 'm'},
+      {'provider': 'custom', 'baseUrl': 'https://openrouter.ai/api/v1', 'key': 'sk-test', 'model': 'm', 'vision': false},
+    ]) {
+      final s = Script([() => say('вижу')]);
+      await make(s, c: ChatConnection.fromJson(saved)!).send('x', images: [jpg]);
+      expect(pictures(s.requests.single), 1);
+    }
   });
 
   test('отказ не из-за картинок: видна первая ошибка, картинки остаются', () async {
-    final s = Script([
-      () => refuse(400, 'первая'),
-      () => refuse(400, 'вторая'),
-      () => refuse(400, 'третья'),
-      () => say('ок'),
-    ]);
+    final s = Script([draw, () => refuse(400, 'первая'), () => refuse(400, 'вторая'), () => say('ок')]);
     final c = make(s);
-    await c.send('x', images: [png, png]);
+    await c.send('x');
     expect(c.error!.detail, 'первая');
     expect(c.messages.where((m) => m.role == ChatRole.notice), isEmpty);
     await c.retry();
-    expect([for (final r in s.requests) pictures(r)], [2, 1, 0, 2]);
+    expect([for (final r in s.requests) pictures(r)], [0, 1, 0, 1]);
   });
 
   test('непонятный ответ сервиса — ошибка в чате, а не вечное ожидание', () async {
