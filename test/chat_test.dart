@@ -263,6 +263,61 @@ void main() {
     expect(s.requests.length, 4);
   });
 
+  int pictures(Map<String, Object?> request) => 'image_url":'.allMatches(jsonEncode(request)).length;
+  h.StreamedResponse refuse(int code, String why) =>
+      h.StreamedResponse(Stream.value(utf8.encode('{"error":{"message":"$why"}}')), code);
+  h.StreamedResponse say(String t) => sse([delta({'content': t})]);
+
+  test('сервис не принял картинки: их становится меньше, и разговор идёт дальше', () async {
+    final s = Script([
+      () => refuse(400, 'too many images'),
+      () => say('вижу одну'),
+      () => say('дальше'),
+      () => refuse(400, 'no images'),
+      () => say('без картинок'),
+      () => say('ещё'),
+    ]);
+    final c = make(s);
+    await c.send('смотри', images: [png, png, Uint8List.fromList([0xFF, 0xD8, 7, 7])]);
+    expect(c.error, isNull);
+    expect([for (final m in c.messages) m.role], [ChatRole.user, ChatRole.notice, ChatRole.assistant]);
+    expect(c.messages[1].text, contains('too many images'));
+    expect(jsonEncode(s.requests[1]), contains('data:image/jpeg'), reason: 'остаётся самая новая');
+    await c.send('а теперь');
+    await c.send('новая', images: [png]);
+    expect(c.error, isNull);
+    await c.send('и ещё');
+    expect(c.messages.last.text, 'ещё');
+    expect([for (final r in s.requests) pictures(r)], [3, 1, 1, 1, 0, 0]);
+  });
+
+  test('отказ не из-за картинок: видна первая ошибка, картинки остаются', () async {
+    final s = Script([
+      () => refuse(400, 'первая'),
+      () => refuse(400, 'вторая'),
+      () => refuse(400, 'третья'),
+      () => say('ок'),
+    ]);
+    final c = make(s);
+    await c.send('x', images: [png, png]);
+    expect(c.error!.detail, 'первая');
+    expect(c.messages.where((m) => m.role == ChatRole.notice), isEmpty);
+    await c.retry();
+    expect([for (final r in s.requests) pictures(r)], [2, 1, 0, 2]);
+  });
+
+  test('непонятный ответ сервиса — ошибка в чате, а не вечное ожидание', () async {
+    final body = StreamController<List<int>>();
+    addTearDown(body.close);
+    final s = Script([() => h.StreamedResponse(body.stream, 200, headers: {'content-type': 'text/event-stream'})]);
+    final c = make(s);
+    final run = c.send('x');
+    body.add(utf8.encode('data: {"usage":{"prompt_tokens":"много"}}\n\n'));
+    await run.timeout(const Duration(seconds: 5));
+    expect(c.error, isNotNull);
+    expect(c.busy, isFalse);
+  });
+
   test('сервер без потока отвечает целиком', () async {
     final s = Script([
       () => h.StreamedResponse(

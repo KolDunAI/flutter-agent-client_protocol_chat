@@ -57,6 +57,7 @@ class AgentChatController extends ChangeNotifier {
   ChatConnection get connection => _connection;
   set connection(ChatConnection c) {
     _connection = c;
+    _pictureLimit = _keepImages;
     error = null;
     notifyListeners();
     onConnectionChanged?.call(c);
@@ -102,6 +103,8 @@ class AgentChatController extends ChangeNotifier {
 
   Future<void> send(String text, {List<Uint8List> images = const []}) async {
     if (busy || (text.trim().isEmpty && images.isEmpty)) return;
+    // новая картинка — новая попытка её показать
+    if (images.isNotEmpty) _pictureLimit = math.max(1, _pictureLimit);
     messages.add(ChatMessage(ChatRole.user, text: text.trim(), images: [...images], context: contextProvider?.call()));
     await _run();
   }
@@ -133,6 +136,7 @@ class AgentChatController extends ChangeNotifier {
   void clear() {
     stop();
     messages.clear();
+    _pictureLimit = _keepImages;
     error = null;
     contextTokens = 0;
     cost = 0;
@@ -173,6 +177,9 @@ class AgentChatController extends ChangeNotifier {
       // остановил человек
     } on ChatApiException catch (e) {
       error = e;
+    } on Object catch (e) {
+      // непредвиденный сбой тоже виден в чате, а не обрывает его молча
+      error = ChatApiException('Сбой в чате', detail: '$e');
     } finally {
       status = null;
       if (identical(_cancel, cancel)) _cancel = null;
@@ -184,7 +191,9 @@ class AgentChatController extends ChangeNotifier {
   Future<ChatMessage> _answer(CancelToken cancel) async {
     final conn = _connection;
     final api = ChatApi(conn, http: http);
-    final body = buildRequest();
+    var body = buildRequest();
+    final limit = _pictureLimit;
+    ChatApiException? refused; // отказ, после которого убраны картинки
     for (var attempt = 0; ; attempt++) {
       final m = ChatMessage(ChatRole.assistant, model: conn.model);
       messages.add(m);
@@ -203,6 +212,15 @@ class AgentChatController extends ChangeNotifier {
           contextTokens = usage.prompt + usage.completion;
           cost += usage.cost ?? 0;
         }
+        if (refused != null) {
+          final note = _pictureLimit > 0
+              ? 'Сервис не принял столько картинок сразу. Модель видит только одну, самую новую.'
+              : 'Сервис не принял картинки, модель ответила без них. Можно выбрать другую модель.';
+          messages.insert(
+            messages.indexOf(m),
+            ChatMessage(ChatRole.notice, text: [note, if (refused.detail.isNotEmpty) refused.detail].join('\n')),
+          );
+        }
         if (m.isEmpty) {
           messages.remove(m);
           _notice('Модель ничего не ответила. Попробуйте ещё раз или выберите другую модель.');
@@ -216,9 +234,28 @@ class AgentChatController extends ChangeNotifier {
         m.calls.clear(); // недописанные вызовы выполнять нельзя
         if (m.isEmpty || m.text.trim().isEmpty) messages.remove(m);
         final again = e is ChatApiException && e.temporary && m.isEmpty && attempt < 2;
-        if (!again) rethrow;
+        if (!again) {
+          if (e is ChatApiException && m.isEmpty && _picturesSent > 0 && _mayBePictures(e)) {
+            // картинки остаются в истории, и без этого отказ повторялся бы вечно
+            refused ??= e;
+            _pictureLimit = _picturesSent > 1 ? 1 : 0;
+            body = buildRequest();
+            attempt = -1;
+            status = 'Сервис не принял картинки. Повторяю…';
+            notifyListeners();
+            continue;
+          }
+          if (refused != null) {
+            _pictureLimit = limit; // дело было не в картинках
+            if (e is ChatApiException) throw refused;
+          }
+          rethrow;
+        }
         final wait = e.retryAfter ?? retryDelay * (attempt + 1);
-        if (wait > const Duration(seconds: 30)) rethrow;
+        if (wait > const Duration(seconds: 30)) {
+          if (refused != null) _pictureLimit = limit;
+          rethrow;
+        }
         status = '${e.message}. Повторяю…';
         notifyListeners();
         await Future.any([Future<void>.delayed(wait), cancel.future]);
@@ -265,6 +302,14 @@ class AgentChatController extends ChangeNotifier {
 
   /// Сколько последних картинок уходит в модель: каждая стоит токенов.
   static const _keepImages = 4;
+
+  /// То же с поправкой на отказы сервиса: у каждого свой предел.
+  int _pictureLimit = _keepImages;
+  int _picturesSent = 0;
+
+  static bool _mayBePictures(ChatApiException e) =>
+      const [400, 404, 408, 413, 415, 422].contains(e.status) || (e.status ?? 0) >= 500;
+
   static const _maxToolText = 60000;
 
   /// История в формате chat/completions, урезанная под контекст модели.
@@ -288,11 +333,19 @@ class AgentChatController extends ChangeNotifier {
       }
     }
     final see = _connection.vision ?? false;
-    var left = _keepImages;
+    var left = _pictureLimit;
+    _picturesSent = 0;
+    bool take() {
+      if (left <= 0) return false;
+      left--;
+      _picturesSent++;
+      return true;
+    }
+
     final out = <Json>[];
     // с конца: свежие картинки важнее
     for (final m in list.reversed) {
-      out.insertAll(0, m.role == ChatRole.user ? [_user(m, see, () => left-- > 0)] : _assistant(m, see, () => left-- > 0, short));
+      out.insertAll(0, m.role == ChatRole.user ? [_user(m, see, take)] : _assistant(m, see, take, short));
     }
     return [
       if (systemPrompt.isNotEmpty) {'role': 'system', 'content': systemPrompt},
@@ -319,7 +372,7 @@ class AgentChatController extends ChangeNotifier {
   }
 
   static Json _user(ChatMessage m, bool see, bool Function() take) {
-    final pics = [if (see) for (final i in m.images) if (take()) i];
+    final pics = [if (see) for (final i in m.images.reversed) if (take()) i].reversed.toList();
     final text = [
       ?m.context,
       if (m.text.isNotEmpty) m.text,
@@ -339,10 +392,10 @@ class AgentChatController extends ChangeNotifier {
   List<Json> _assistant(ChatMessage m, bool see, bool Function() take, Set<ToolCall> short) {
     final pics = <(String, Uint8List)>[
       if (see)
-        for (final c in m.calls)
-          for (final i in c.output?.images ?? const <Uint8List>[])
+        for (final c in m.calls.reversed)
+          for (final i in (c.output?.images ?? const <Uint8List>[]).reversed)
             if (take()) (c.name, i),
-    ];
+    ].reversed.toList();
     // размышления возвращаются только той модели, которая их написала
     final same = m.model == _connection.model;
     return [
