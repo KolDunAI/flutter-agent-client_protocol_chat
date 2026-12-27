@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -99,6 +100,73 @@ void main() {
       expect(t.takeException(), isNull);
     });
   }
+
+  testWidgets('запрос без ответа уходит новой модели вместе с картинкой', (t) async {
+    final png = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    );
+    final seen = <Map<Object?, Object?>>[];
+    h.Response json(Object o, [int code = 200]) =>
+        h.Response.bytes(utf8.encode(jsonEncode(o)), code, headers: {'content-type': 'application/json'});
+    final c = AgentChatController(
+      connection: const ChatConnection(apiKey: 'k', model: 'old/one', vision: true),
+      retryDelay: Duration.zero,
+      http: () => MockClient((r) async {
+        if (r.url.path.endsWith('/models')) return json({'data': <Object?>[]});
+        final q = jsonDecode(r.body) as Map;
+        seen.add(q);
+        return q['model'] == 'new/two'
+            ? json({
+                'choices': [
+                  {
+                    'message': {'content': 'вижу гитару'},
+                  },
+                ],
+              })
+            : json({
+                'error': {'message': 'limit'},
+              }, 429);
+      }),
+    );
+    await t.pumpWidget(MaterialApp(home: Scaffold(body: AgentChatView(controller: c))));
+    unawaited(c.send('сделай гитару', images: [png]));
+    await t.pumpAndSettle();
+    expect(c.error!.status, 429);
+    final before = seen.length;
+
+    await t.tap(find.text('Другая модель'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField).last, 'new/two');
+    await t.pumpAndSettle();
+    await t.tap(find.text('Взять «new/two»'));
+    await t.pumpAndSettle();
+    expect(seen.length, before + 1);
+    expect(jsonEncode(seen.last), allOf(contains('сделай гитару'), contains('data:image/png')));
+    expect(find.textContaining('вижу гитару', findRichText: true), findsWidgets);
+    expect(c.messages.where((m) => m.role == ChatRole.user).length, 1);
+    expect(find.text('Отправить снова'), findsNothing);
+
+    // подключение сменили в настройках: сам запрос не уходит, но есть кнопка
+    c.connection = c.connection.withModel('old/one');
+    unawaited(c.send('ещё одну', images: [png]));
+    await t.pumpAndSettle();
+    final n = seen.length;
+    c.connection = c.connection.withModel('new/two');
+    await t.pumpAndSettle();
+    expect(seen.length, n);
+    await t.tap(find.text('Отправить снова'));
+    await t.pumpAndSettle();
+    expect(seen.length, n + 1);
+    expect(c.unanswered, isFalse);
+
+    // слепой модели запрос с картинкой не отдаём
+    c.connection = c.connection.withModel('blind', const ModelInfo('blind', vision: false));
+    unawaited(c.send('и эту', images: [png]));
+    await t.pumpAndSettle();
+    expect(seen.length, n + 1);
+    expect(find.text('Эта модель не видит картинок'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets('название руками: опечатка — предупреждение, повтор — подключение', (t) async {
     ChatConnection? got;
