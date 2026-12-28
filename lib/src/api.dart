@@ -10,13 +10,26 @@ import 'models.dart';
 typedef HttpFactory = h.Client Function();
 typedef Json = Map<String, Object?>;
 
+/// Сбой связи, а не отказ сервиса.
+enum LinkTrouble {
+  /// Соединиться не удалось или связь пропала до начала ответа.
+  offline,
+
+  /// Связь оборвалась или замолчала, когда сервис уже принял запрос:
+  /// повтор может стоить ещё одного запроса.
+  cut,
+}
+
 /// Ошибка сервиса понятными словами; [detail] — что ответил сервер.
 class ChatApiException implements Exception {
-  const ChatApiException(this.message, {this.status, this.detail = '', this.retryAfter});
+  const ChatApiException(this.message, {this.status, this.detail = '', this.retryAfter, this.link});
   final String message;
   final int? status;
   final String detail;
   final Duration? retryAfter;
+
+  /// Не null — дело в связи, и тот же запрос пройдёт, когда она вернётся.
+  final LinkTrouble? link;
 
   /// Стоит ли повторить тот же запрос.
   bool get temporary => status == 429 || status == 408 || (status != null && status! >= 500) || _saysTemporary(status, detail);
@@ -130,6 +143,7 @@ class ChatApi {
     // закрытие клиента обрывает и ожидание ответа, и поток
     unawaited(cancel.future.then((_) => client.close()));
     final acc = _Accumulator(into);
+    var answered = false;
     try {
       final req = h.Request('POST', _uri('/chat/completions'))
         ..headers.addAll({..._headers, 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
@@ -148,6 +162,7 @@ class ChatApi {
             ],
         });
       final res = await _race(client.send(req).timeout(const Duration(minutes: 5)), cancel);
+      answered = true;
       if (res.statusCode != 200) {
         final text = await _race(res.stream.bytesToString().timeout(const Duration(seconds: 30)), cancel);
         throw _error(res.statusCode, text, res.headers);
@@ -199,7 +214,7 @@ class ChatApi {
       return (acc.usage, acc.finishReason);
     } on Object catch (e) {
       if (cancel.isCancelled) throw const ChatCancelled();
-      throw _wrap(e);
+      throw _wrap(e, answered: answered);
     } finally {
       client.close();
     }
@@ -210,12 +225,32 @@ class ChatApi {
     return Future.any([f, cancel.future.then((_) => throw const ChatCancelled())]);
   }
 
-  Object _wrap(Object e) => switch (e) {
+  Object _wrap(Object e, {bool answered = false}) => switch (e) {
     ChatApiException() || ChatCancelled() => e,
-    TimeoutException() => ChatApiException('Сервис не ответил вовремя', detail: Uri.parse(connection.baseUrl).host),
+    TimeoutException() => ChatApiException('Сервис не ответил вовремя', detail: _host, link: _local ? null : LinkTrouble.cut),
     FormatException() => const ChatApiException('Сервис ответил непонятно: это точно OpenAI-совместимый адрес?'),
-    _ => ChatApiException('Нет связи с ${Uri.parse(connection.baseUrl).host}', detail: _clean('$e')),
+    _ => ChatApiException(
+      answered ? 'Связь с $_host оборвалась' : 'Нет связи с $_host',
+      detail: _clean('$e'),
+      link: !_mayRecover(e)
+          ? null
+          : answered
+          ? LinkTrouble.cut
+          : LinkTrouble.offline,
+    ),
   };
+
+  String get _host => Uri.parse(connection.baseUrl).host;
+
+  /// Свой сервер рядом: молчит — значит считает, отказал — значит не запущен.
+  bool get _local => ChatConnection.isLocalHost(_host);
+
+  /// Пройдёт ли сбой сам. Негодный сертификат и ошибка в коде — нет.
+  bool _mayRecover(Object e) {
+    if (e is! Exception) return false;
+    final s = '$e';
+    return !s.contains('CERTIFICATE_VERIFY_FAILED') && !(_local && s.contains('refused'));
+  }
 
   /// Ключ не должен попасть на экран, даже если сервер его повторил.
   String _clean(String s) {
