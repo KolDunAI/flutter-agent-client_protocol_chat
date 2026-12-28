@@ -204,7 +204,30 @@ class AgentChatController extends ChangeNotifier {
     }
   }
 
+  /// Сколько раз повторить запрос, пока связи нет: с паузами до 15 секунд это
+  /// полторы минуты и больше. Если сервис уже начал отвечать, повторов меньше:
+  /// каждый может стоить запроса из дневного лимита.
+  static const _offlineRetries = 8, _cutRetries = 3;
+
   Future<ChatMessage> _answer(CancelToken cancel) async {
+    final start = messages.length;
+    final torn = <ChatMessage>[];
+    try {
+      return await _attempts(cancel, torn);
+    } on Object {
+      // целого ответа нет: остаётся самый длинный из оборванных
+      final last = messages.length > start ? messages.last : null;
+      final best = torn.fold(last, (a, b) => a == null || b.text.length > a.text.length ? b : a);
+      if (best != null && !identical(best, last)) {
+        if (last != null) messages.remove(last);
+        messages.add(best);
+      }
+      rethrow;
+    }
+  }
+
+  /// Ответ модели с повторами. В [torn] попадают ответы, оборванные связью.
+  Future<ChatMessage> _attempts(CancelToken cancel, List<ChatMessage> torn) async {
     final conn = _connection;
     final api = ChatApi(conn, http: http);
     if (conn.vision == false && messages.lastWhere((m) => m.role == ChatRole.user).images.isNotEmpty) {
@@ -216,6 +239,7 @@ class AgentChatController extends ChangeNotifier {
     var body = buildRequest();
     final limit = _pictureLimit;
     ChatApiException? refused; // отказ, после которого убраны картинки
+    var lost = 0, cuts = 0; // сбои связи: все и посреди ответа
     for (var attempt = 0; ; attempt++) {
       final m = ChatMessage(ChatRole.assistant, model: conn.model);
       messages.add(m);
@@ -255,6 +279,28 @@ class AgentChatController extends ChangeNotifier {
       } on Object catch (e) {
         m.calls.clear(); // недописанные вызовы выполнять нельзя
         if (m.isEmpty || m.text.trim().isEmpty) messages.remove(m);
+        if (e is ChatApiException && e.link != null) {
+          lost++;
+          if (e.link == LinkTrouble.cut) cuts++;
+          if (lost <= _offlineRetries && cuts <= _cutRetries) {
+            // начатый ответ не продолжить, модель напишет его заново
+            if (messages.remove(m)) torn.add(m);
+            attempt--; // на сбои самого сервиса свой счёт
+            status = '${e.message}. Жду и повторяю, попытка ${lost + 1}…';
+            notifyListeners();
+            await _pause(retryDelay * math.min(lost, 5), cancel);
+            continue;
+          }
+          if (refused != null) _pictureLimit = limit;
+          throw ChatApiException(
+            e.message,
+            link: e.link,
+            detail: [
+              if (e.detail.isNotEmpty) e.detail,
+              'Повторы не помогли. Запрос сохранён: нажмите «Повторить», когда связь наладится.',
+            ].join('\n'),
+          );
+        }
         final again = e is ChatApiException && e.temporary && m.isEmpty && attempt < 2;
         if (!again) {
           if (e is ChatApiException && m.isEmpty && _picturesSent > 0 && _mayBePictures(e)) {
@@ -303,10 +349,14 @@ class AgentChatController extends ChangeNotifier {
         }
         status = '${e.message}. Повторяю…';
         notifyListeners();
-        await Future.any([Future<void>.delayed(wait), cancel.future]);
-        if (cancel.isCancelled) throw const ChatCancelled();
+        await _pause(wait, cancel);
       }
     }
+  }
+
+  static Future<void> _pause(Duration d, CancelToken cancel) async {
+    await Future.any([Future<void>.delayed(d), cancel.future]);
+    if (cancel.isCancelled) throw const ChatCancelled();
   }
 
   Future<void> _runTool(ToolCall c, CancelToken cancel) async {

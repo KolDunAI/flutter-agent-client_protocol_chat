@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -377,6 +378,127 @@ void main() {
     expect(c.messages.where((m) => m.role == ChatRole.notice), isEmpty);
     await c.retry();
     expect([for (final r in s.requests) pictures(r)], [0, 1, 0, 1]);
+  });
+
+  test('связи нет: чат ждёт её и отвечает, картинка на месте', () async {
+    h.StreamedResponse offline() => throw h.ClientException('SocketException: Failed host lookup');
+    final s = Script([for (var i = 0; i < 8; i++) offline, () => say('ок')]);
+    final c = make(s);
+    final seen = <String?>{};
+    c.addListener(() => seen.add(c.status));
+    await c.send('x', images: [jpg]);
+    expect(c.error, isNull);
+    expect(c.messages.last.text, 'ок');
+    expect(seen, contains('Нет связи с openrouter.ai. Жду и повторяю, попытка 2…'));
+    expect([for (final r in s.requests) pictures(r)], everyElement(1));
+  });
+
+  test('связь так и не вернулась: ошибка, запрос можно повторить', () async {
+    var up = false;
+    var n = 0;
+    final c = AgentChatController(
+      connection: conn,
+      retryDelay: Duration.zero,
+      http: () => MockClient.streaming((_, _) async {
+        n++;
+        return up ? say('ок') : throw h.ClientException('нет сети');
+      }),
+    );
+    await c.send('x');
+    expect(n, 9);
+    expect(c.error!.message, 'Нет связи с openrouter.ai');
+    expect(c.error!.detail, contains('Запрос сохранён'));
+    up = true;
+    await c.retry();
+    expect(c.error, isNull);
+    expect([for (final m in c.messages) m.text], ['x', 'ок']);
+  });
+
+  test('связь рвётся посреди ответа: ответ приходит заново, обрывки не копятся', () async {
+    FutureOr<h.StreamedResponse> Function() torn(String text) =>
+        () => h.StreamedResponse(
+          () async* {
+            yield utf8.encode('data: ${jsonEncode(delta({'content': text}))}\n\n');
+            throw h.ClientException('Connection closed while receiving data');
+          }(),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+    var c = make(Script([torn('При'), () => say('Привет')]));
+    await c.send('x');
+    expect(c.error, isNull);
+    expect([for (final m in c.messages) m.text], ['x', 'Привет']);
+
+    // не вернулась: остаётся самый длинный обрывок, повторов мало
+    final s = Script([torn('а'), torn('абв'), torn('б'), torn('г')]);
+    c = make(s);
+    await c.send('x');
+    expect(s.requests.length, 4);
+    expect(c.error!.message, 'Связь с openrouter.ai оборвалась');
+    expect([for (final m in c.messages) m.text], ['x', 'абв']);
+  });
+
+  test('пока связи нет, запрос можно остановить', () async {
+    final c = AgentChatController(
+      connection: conn,
+      retryDelay: const Duration(minutes: 1),
+      http: () => MockClient.streaming((_, _) async => throw h.ClientException('нет сети')),
+    );
+    final run = c.send('x');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    c.stop();
+    await run.timeout(const Duration(seconds: 5));
+    expect(c.error, isNull);
+    expect(c.unanswered, isTrue);
+  });
+
+  test('что само не пройдёт, не повторяется: сертификат, свой выключенный сервер', () async {
+    for (final (url, text) in [
+      ('https://openrouter.ai/api/v1', 'HandshakeException: CERTIFICATE_VERIFY_FAILED'),
+      ('http://192.168.1.5:1234/v1', 'Connection refused'),
+    ]) {
+      var n = 0;
+      final c = AgentChatController(
+        connection: ChatConnection(providerId: 'custom', baseUrl: url, model: 'm'),
+        retryDelay: Duration.zero,
+        http: () => MockClient.streaming((_, _) async {
+          n++;
+          throw h.ClientException(text);
+        }),
+      );
+      await c.send('x');
+      expect(n, 1);
+      expect(c.error, isNotNull);
+    }
+  });
+
+  test('настоящие обрывы: до ответа, посреди ответа, потом ответ', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    String chunk(String s) => '${utf8.encode(s).length.toRadixString(16)}\r\n$s\r\n';
+    String data(String text) => chunk('data: ${jsonEncode(delta({'content': text}))}\n\n');
+    const head = 'HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n';
+    var n = 0;
+    server.listen((s) {
+      final turn = ++n;
+      var answered = false;
+      s.listen((_) async {
+        if (answered) return;
+        answered = true;
+        if (turn == 2) s.write('$head${data('При')}');
+        if (turn == 3) s.write('$head${data('Привет')}${chunk('data: [DONE]\n\n')}0\r\n\r\n');
+        await s.flush();
+        s.destroy();
+      }, onError: (Object _) {});
+    });
+    final c = AgentChatController(
+      connection: ChatConnection(providerId: 'custom', baseUrl: 'http://127.0.0.1:${server.port}/v1', model: 'm'),
+      retryDelay: Duration.zero,
+    );
+    await c.send('x');
+    expect(c.error, isNull);
+    expect(n, 3);
+    expect([for (final m in c.messages) m.text], ['x', 'Привет']);
   });
 
   test('непонятный ответ сервиса — ошибка в чате, а не вечное ожидание', () async {
