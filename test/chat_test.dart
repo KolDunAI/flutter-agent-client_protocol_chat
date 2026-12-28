@@ -241,15 +241,16 @@ void main() {
       () => fail(429, 'slow down'),
       () => sse([delta({'content': 'ок'})]),
       () => fail(401, 'bad key sk-test'),
-      () => sse([
-        delta({'content': 'полов'}),
-        {
-          'error': {'code': 502, 'message': 'upstream'},
-          'choices': [
-            {'delta': {'content': ''}, 'finish_reason': 'error'},
-          ],
-        },
-      ]),
+      for (var i = 0; i < 6; i++)
+        () => sse([
+          delta({'content': 'полов'}),
+          {
+            'error': {'code': 502, 'message': 'upstream'},
+            'choices': [
+              {'delta': {'content': ''}, 'finish_reason': 'error'},
+            ],
+          },
+        ]),
     ]);
     final c = make(s);
     await c.send('x');
@@ -260,8 +261,8 @@ void main() {
     expect(c.messages.last.role, ChatRole.user);
     await c.retry();
     expect(c.error!.status, 502);
-    expect(c.messages.last.text, 'полов');
-    expect(s.requests.length, 4);
+    expect([for (final m in c.messages) m.text], ['x', 'ок', 'y', 'полов']);
+    expect(s.requests.length, 9);
   });
 
   int pictures(Map<String, Object?> request) => 'image_url":'.allMatches(jsonEncode(request)).length;
@@ -335,7 +336,7 @@ void main() {
   };
   outages.forEach((name, fail) {
     test('временный сбой, $name: картинка остаётся, вслепую модель не отвечает', () async {
-      final s = Script([fail, fail, fail, () => say('вижу'), () => say('помню')]);
+      final s = Script([for (var i = 0; i < 6; i++) fail, () => say('вижу'), () => say('помню')]);
       final c = make(s);
       await c.send('гитара по фото', images: [jpg]);
       expect(c.error!.message, 'У сервиса временный сбой');
@@ -344,7 +345,7 @@ void main() {
       await c.retry();
       expect(c.messages.last.text, 'вижу');
       await c.send('дальше');
-      expect([for (final r in s.requests) pictures(r)], [1, 1, 1, 1, 1]);
+      expect([for (final r in s.requests) pictures(r)], List.filled(8, 1));
     });
   });
 
@@ -378,6 +379,40 @@ void main() {
     expect(c.messages.where((m) => m.role == ChatRole.notice), isEmpty);
     await c.retry();
     expect([for (final r in s.requests) pictures(r)], [0, 1, 0, 1]);
+  });
+
+  test('лимит модели: 5 автоповторов на каждый шаг, дневной лимит не повторяется', () async {
+    h.StreamedResponse limit(String text, [Map<String, String> headers = const {}]) => h.StreamedResponse(
+      Stream.value(
+        utf8.encode(
+          jsonEncode({
+            'error': {'code': 429, 'message': text},
+          }),
+        ),
+      ),
+      429,
+      headers: {'content-type': 'application/json', ...headers},
+    );
+    h.StreamedResponse busy() => limit('m/x is temporarily rate-limited upstream');
+    final s = Script([for (var i = 0; i < 5; i++) busy, draw, for (var i = 0; i < 5; i++) busy, () => say('готово')]);
+    final c = make(s);
+    final seen = <String?>{};
+    c.addListener(() => seen.add(c.status));
+    await c.send('x');
+    expect(c.error, isNull);
+    expect(c.messages.last.text, 'готово');
+    expect(seen.whereType<String>(), contains(endsWith('Автоповтор 5 из 5…')));
+
+    for (final (reply, message) in [
+      (() => limit('Rate limit exceeded: free-models-per-day'), startsWith('Дневной лимит')),
+      (() => limit('busy', {'retry-after': '3600'}), startsWith('Исчерпан лимит')),
+    ]) {
+      final s = Script([reply]);
+      final c = make(s);
+      await c.send('x');
+      expect(s.requests.length, 1);
+      expect(c.error!.message, message);
+    }
   });
 
   test('связи нет: чат ждёт её и отвечает, картинка на месте', () async {
@@ -430,10 +465,10 @@ void main() {
     expect([for (final m in c.messages) m.text], ['x', 'Привет']);
 
     // не вернулась: остаётся самый длинный обрывок, повторов мало
-    final s = Script([torn('а'), torn('абв'), torn('б'), torn('г')]);
+    final s = Script([torn('а'), torn('абв'), for (var i = 0; i < 4; i++) torn('б')]);
     c = make(s);
     await c.send('x');
-    expect(s.requests.length, 4);
+    expect(s.requests.length, 6);
     expect(c.error!.message, 'Связь с openrouter.ai оборвалась');
     expect([for (final m in c.messages) m.text], ['x', 'абв']);
   });

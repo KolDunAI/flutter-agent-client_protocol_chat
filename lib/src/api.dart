@@ -283,8 +283,29 @@ class ChatApi {
           'В ключе ${_key.length} символов, а у OpenRouter их 73: похоже, он скопирован не целиком.',
       ].join('\n');
     }
+    if (status == 429 && _daily.hasMatch(body)) {
+      return ChatApiException(
+        'Дневной лимит запросов исчерпан: выберите другую модель или продолжите завтра',
+        status: status,
+        detail: _clean(detail),
+        retryAfter: const Duration(days: 1), // повторы не помогут
+      );
+    }
+    return describeError(status, _clean(detail), retryAfter: _retryAfter(headers));
+  }
+
+  /// Дневной лимит бесплатных моделей OpenRouter.
+  static final _daily = RegExp('free-models-per-day|free_tier_daily');
+
+  /// Сколько ждать: `Retry-After` или, у минутного лимита OpenRouter, время
+  /// сброса. Далёкому сбросу не верим: часы устройства могут врать.
+  static Duration? _retryAfter(Map<String, String> headers) {
     final after = int.tryParse(headers['retry-after'] ?? '');
-    return describeError(status, _clean(detail), retryAfter: after == null ? null : Duration(seconds: after));
+    if (after != null) return Duration(seconds: after);
+    final reset = int.tryParse(headers['x-ratelimit-reset'] ?? '');
+    if (reset == null || headers['x-ratelimit-remaining'] != '0') return null;
+    final left = Duration(milliseconds: reset - DateTime.now().millisecondsSinceEpoch);
+    return left.isNegative || left > const Duration(minutes: 1) ? null : left;
   }
 
   /// Что ответил посредник и, если есть, сам поставщик модели.

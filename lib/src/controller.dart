@@ -207,7 +207,14 @@ class AgentChatController extends ChangeNotifier {
   /// Сколько раз повторить запрос, пока связи нет: с паузами до 15 секунд это
   /// полторы минуты и больше. Если сервис уже начал отвечать, повторов меньше:
   /// каждый может стоить запроса из дневного лимита.
-  static const _offlineRetries = 8, _cutRetries = 3;
+  static const _offlineRetries = 8, _cutRetries = 5;
+
+  /// Сколько раз повторить запрос при временном отказе самого сервиса. Паузы
+  /// удваиваются до 30 секунд, вместе это дольше минутного лимита.
+  static const _refusalRetries = 5;
+
+  /// Дольше не ждём, даже если сервис просит: пусть решает человек.
+  static const _longestWait = Duration(seconds: 65);
 
   Future<ChatMessage> _answer(CancelToken cancel) async {
     final start = messages.length;
@@ -301,7 +308,10 @@ class AgentChatController extends ChangeNotifier {
             ].join('\n'),
           );
         }
-        final again = e is ChatApiException && e.temporary && m.isEmpty && attempt < 2;
+        var wait = retryDelay * math.min(1 << math.min(attempt, 4), 10);
+        final asked = e is ChatApiException ? e.retryAfter : null;
+        if (asked != null && asked > wait) wait = asked;
+        final again = e is ChatApiException && e.temporary && attempt < _refusalRetries && wait <= _longestWait;
         if (!again) {
           if (e is ChatApiException && m.isEmpty && _picturesSent > 0 && _mayBePictures(e)) {
             // картинки остаются в истории, и без этого отказ повторялся бы вечно
@@ -342,12 +352,8 @@ class AgentChatController extends ChangeNotifier {
           }
           rethrow;
         }
-        final wait = e.retryAfter ?? retryDelay * (attempt + 1);
-        if (wait > const Duration(seconds: 30)) {
-          if (refused != null) _pictureLimit = limit;
-          rethrow;
-        }
-        status = '${e.message}. Повторяю…';
+        if (messages.remove(m)) torn.add(m);
+        status = '${e.message}. Автоповтор ${attempt + 1} из $_refusalRetries…';
         notifyListeners();
         await _pause(wait, cancel);
       }
